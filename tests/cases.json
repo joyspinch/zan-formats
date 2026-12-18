@@ -1,0 +1,97 @@
+{
+  "binary_codecs_hardening": {
+    "arc": true,
+    "out": "tests/conformance/binary_codecs_hardening.out",
+    "src": "tests/conformance/binary_codecs_hardening.zan"
+  },
+  "binary_data_hardening": {
+    "arc": true,
+    "out": "tests/conformance/binary_data_hardening.out",
+    "src": "tests/conformance/binary_data_hardening.zan"
+  },
+  "binary_serialization_hardening": {
+    "arc": true,
+    "out": "tests/conformance/binary_serialization_hardening.out",
+    "src": "tests/conformance/binary_serialization_hardening.zan"
+  },
+  "bson_corpus": {
+    "arc": true,
+    "out": "tests/conformance/bson_corpus.out",
+    "src": "tests/conformance/bson_corpus.zan"
+  },
+  "bson_values": {
+    "arc": true,
+    "out": "tests/conformance/bson_values.out",
+    "src": "tests/conformance/bson_values.zan"
+  },
+  "cbor_values": {
+    "arc": true,
+    "out": "tests/conformance/cbor_values.out",
+    "src": "tests/conformance/cbor_values.zan"
+  },
+  "config_tabular_hardening": {
+    "arc": true,
+    "out": "tests/conformance/config_tabular_hardening.out",
+    "src": "tests/conformance/config_tabular_hardening.zan"
+  },
+  "core_pkgs_round15": {
+    "arc": true,
+    "out": "tests/conformance/core_pkgs_round15.out",
+    "src": "tests/conformance/core_pkgs_round15.zan"
+  },
+  "csv_roundtrip": {
+    "arc": true,
+    "out": "tests/conformance/csv_roundtrip.out",
+    "src": "tests/conformance/csv_roundtrip.zan"
+  },
+  "formats_deep_security": {
+    "arc": true,
+    "out": "tests/conformance/formats_deep_security.out",
+    "src": "tests/conformance/formats_deep_security.zan"
+  },
+  "ini_csv_roundtrip": {
+    "arc": true,
+    "out": "tests/conformance/ini_csv_roundtrip.out",
+    "src": "tests/conformance/ini_csv_roundtrip.zan"
+  },
+  "msgpack_corpus": {
+    "arc": true,
+    "out": "tests/conformance/msgpack_corpus.out",
+    "src": "tests/conformance/msgpack_corpus.zan"
+  },
+  "msgpack_values": {
+    "arc": true,
+    "out": "tests/conformance/msgpack_values.out",
+    "src": "tests/conformance/msgpack_values.zan"
+  },
+  "parser_bomb_matrix": {
+    "arc": true,
+    "out": "tests/conformance/parser_bomb_matrix.out",
+    "src": "tests/conformance/parser_bomb_matrix.zan"
+  },
+  "protobuf_wire": {
+    "arc": true,
+    "out": "tests/conformance/protobuf_wire.out",
+    "src": "tests/conformance/protobuf_wire.zan"
+  },
+  "serialization_formats_hardening": {
+    "arc": true,
+    "out": "tests/conformance/serialization_formats_hardening.out",
+    "src": "tests/conformance/serialization_formats_hardening.zan"
+  },
+  "serialization_suite": {
+    "arc": true,
+    "out": "tests/conformance/serialization_suite.out",
+    "src": "tests/conformance/serialization_suite.zan"
+  },
+  "toml_roundtrip": {
+    "arc": true,
+    "out": "tests/conformance/toml_roundtrip.out",
+    "src": "tests/conformance/toml_roundtrip.zan"
+  },
+  "yaml_values": {
+    "arc": true,
+    "out": "tests/conformance/yaml_values.out",
+    "src": "tests/conformance/yaml_values.zan"
+  }
+}
