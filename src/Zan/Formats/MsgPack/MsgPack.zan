@@ -34,8 +34,18 @@ public class MsgPack {
         return r.ReadValue(0);
     }
 
+    // 单文件最大读取上限（64 MiB，防超大畸形文件 OOM）。
+    public const long MaxFileBytes = 67108864L;
+
     // 从文件读入并解码。
     public static JsonValue Load(string path) {
+        if (path == null || path == "") {
+            throw new MsgPackException("path is empty");
+        }
+        long sz = File.GetSize64(path);
+        if (sz > MsgPack.MaxFileBytes) {
+            throw new MsgPackException("file exceeds 64 MiB limit");
+        }
         return MsgPack.Unpack(File.ReadAllBytes(path));
     }
 

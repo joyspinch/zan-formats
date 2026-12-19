@@ -70,8 +70,18 @@ public class Bson {
         return r.ReadDocument(0, false);
     }
 
+    // 单文件最大读取上限（64 MiB，防超大畸形文件 OOM）。
+    public const long MaxFileBytes = 67108864L;
+
     // 从文件读入并解码。
     public static JsonValue Load(string path) {
+        if (path == null || path == "") {
+            throw new BsonException("path is empty");
+        }
+        long sz = File.GetSize64(path);
+        if (sz > Bson.MaxFileBytes) {
+            throw new BsonException("file exceeds 64 MiB limit");
+        }
         return Bson.Unpack(File.ReadAllBytes(path));
     }
 
