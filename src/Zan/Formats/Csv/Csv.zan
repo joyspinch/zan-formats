@@ -22,8 +22,8 @@ public class Csv {
         int[] nOffs = new int[next];
         int[] nLens = new int[next];
         if (cur > 0) {
-            NativeMemory.Copy((nint)nOffs, (nint)offs, (long)cur * 4L);
-            NativeMemory.Copy((nint)nLens, (nint)lens, (long)cur * 4L);
+            Array.Copy(offs, 0, nOffs, 0, cur);
+            Array.Copy(lens, 0, nLens, 0, cur);
         }
         offs = nOffs;
         lens = nLens;
@@ -35,7 +35,7 @@ public class Csv {
         while (next < minCap) { next = next * 2; }
         int[] nRows = new int[next];
         if (cur > 0) {
-            NativeMemory.Copy((nint)nRows, (nint)rowStarts, (long)cur * 4L);
+            Array.Copy(rowStarts, 0, nRows, 0, cur);
         }
         rowStarts = nRows;
     }
@@ -80,8 +80,8 @@ public class Csv {
         int n = text.Length;
         nint tPtr = (nint)text;
         int i = 0;
-        if (n >= 3 && (NativeMemory.AsRef<byte>(tPtr) & 255) == 239 && (NativeMemory.AsRef<byte>(tPtr + (nint)1) & 255) == 187
-            && (NativeMemory.AsRef<byte>(tPtr + (nint)2) & 255) == 191) {
+        if (n >= 3 && (text[0] & 255) == 239 && (text[1] & 255) == 187
+            && (text[2] & 255) == 191) {
             i = 3;  // UTF-8 BOM
         }
         int cellCap = n > 2048 ? ((n / 8) + 32) : 128;
@@ -132,7 +132,7 @@ public class Csv {
                 while (loMask != 0UL) {
                     int bIdx = BitOperations.TrailingZeroCount(loMask) >> 3;
                     int hit = i + bIdx;
-                    int delim = NativeMemory.AsRef<byte>(tPtr + (nint)hit) & 255;
+                    int delim = text[hit] & 255;
                     if (delim == sep) {
                         int curRecLen = cellCount - curRecStart;
                         if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1, maxFields); }
@@ -150,7 +150,7 @@ public class Csv {
                         cellOff[cellCount] = fieldStart;
                         cellLen[cellCount] = hit - fieldStart;
                         cellCount = cellCount + 1;
-                        int next = (delim == 13 && hit + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(hit + 1)) & 255) == 10)
+                        int next = (delim == 13 && hit + 1 < n && (text[hit + 1] & 255) == 10)
                             ? (hit + 2) : (hit + 1);
                         fieldStart = next;
                         i = next;
@@ -173,7 +173,7 @@ public class Csv {
                     while (hiMask != 0UL) {
                         int bIdx = BitOperations.TrailingZeroCount(hiMask) >> 3;
                         int hit = i + 8 + bIdx;
-                        int delim = NativeMemory.AsRef<byte>(tPtr + (nint)hit) & 255;
+                        int delim = text[hit] & 255;
                         if (delim == sep) {
                             int curRecLen = cellCount - curRecStart;
                             if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1, maxFields); }
@@ -191,7 +191,7 @@ public class Csv {
                             cellOff[cellCount] = fieldStart;
                             cellLen[cellCount] = hit - fieldStart;
                             cellCount = cellCount + 1;
-                            int next = (delim == 13 && hit + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(hit + 1)) & 255) == 10)
+                            int next = (delim == 13 && hit + 1 < n && (text[hit + 1] & 255) == 10)
                                 ? (hit + 2) : (hit + 1);
                             fieldStart = next;
                             i = next;
@@ -217,14 +217,14 @@ public class Csv {
                 }
             }
 
-            int c = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
+            int c = text[i] & 255;
             int fieldEnd = i;
             // 规范引号且内容连续时，直接记录引号内的原文范围。双写引号、
             // 未闭合引号与宽松拼接仍沿用下方解码路径。
             if (c == 34 && !hasQuoted && i == fieldStart && i + 1 < n) {
-                int close = NativeMemory.Find(tPtr, i + 1, 34, n - i - 1);
+                int close = Buffer.IndexOf(text, i + 1, n - i - 1, (byte)34);
                 if (close >= 0) {
-                    int after = close + 1 < n ? (NativeMemory.AsRef<byte>(tPtr + (nint)(close + 1)) & 255) : -1;
+                    int after = close + 1 < n ? (text[close + 1] & 255) : -1;
                     if (after == sep || after == 13 || after == 10 || after == -1) {
                         fieldStart = i + 1;
                         fieldEnd = close;
@@ -246,9 +246,9 @@ public class Csv {
                     dirty = true;
                     i = i + 1;
                     while (i < n) {
-                        int q = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
+                        int q = text[i] & 255;
                         if (q == 34) {
-                            if (i + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(i + 1)) & 255) == 34) {
+                            if (i + 1 < n && (text[i + 1] & 255) == 34) {
                                 sb.Append("\"");
                                 i = i + 2;
                             } else {
@@ -257,7 +257,7 @@ public class Csv {
                             }
                         } else {
                             int start = i;
-                            int hit = NativeMemory.Find(tPtr, start, 34, n - start);
+                            int hit = Buffer.IndexOf(text, start, n - start, (byte)34);
                             i = hit < 0 ? n : hit;
                             sb.Append(new StringView(tPtr + (nint)start, i - start));
                         }
@@ -290,7 +290,7 @@ public class Csv {
                     fieldStart = i;
                     continue;
                 }
-                if (c == 13 && i + 1 < n && (NativeMemory.AsRef<byte>(tPtr + (nint)(i + 1)) & 255) == 10) {
+                if (c == 13 && i + 1 < n && (text[i + 1] & 255) == 10) {
                     i = i + 2;
                 } else if (c != -1) {
                     i = i + 1;
@@ -305,14 +305,14 @@ public class Csv {
             }
             int begin = i;
             while (i < n) {
-                int d = NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255;
+                int d = text[i] & 255;
                 if (d == sep || d == 13 || d == 10 || d == 34) { break; }
                 i = i + 1;
             }
             if (hasQuoted) {
                 sb.Append(new StringView(tPtr + (nint)begin, i - begin));
                 dirty = true;
-            } else if (i < n && (NativeMemory.AsRef<byte>(tPtr + (nint)i) & 255) == sep) {
+            } else if (i < n && (text[i] & 255) == sep) {
                 int curRecLen = cellCount - curRecStart;
                 if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1, maxFields); }
                 if (cellCount >= cellCap) { Csv.GrowCells(ref cellOff, ref cellLen, cellCount + 1); cellCap = cellOff.Length; }
@@ -393,7 +393,7 @@ public class Csv {
         int last = 0;
         nint fp = (nint)field;
         while (last < flen) {
-            int hit = NativeMemory.Find(fp, last, 34, flen - last);
+            int hit = Buffer.IndexOf(field, last, flen - last, (byte)34);
             if (hit < 0) {
                 sb.Append(new StringView(fp + (nint)last, flen - last));
                 break;
@@ -419,7 +419,7 @@ public class Csv {
         bool needQuote = false;
         if (sepChar >= 0) {
             for (int i = 0; i < flen; i = i + 1) {
-                int c = NativeMemory.AsRef<byte>(fPtr + (nint)i) & 255;
+                int c = field[i] & 255;
                 if (c == sepChar || c == 34 || c == 10 || c == 13) {
                     needQuote = true;
                     break;
@@ -436,7 +436,7 @@ public class Csv {
         sb.Append("\"");
         int last = 0;
         while (last < flen) {
-            int hit = NativeMemory.Find(fPtr, last, 34, flen - last);
+            int hit = Buffer.IndexOf(field, last, flen - last, (byte)34);
             if (hit < 0) {
                 sb.Append(new StringView(fPtr + (nint)last, flen - last));
                 break;

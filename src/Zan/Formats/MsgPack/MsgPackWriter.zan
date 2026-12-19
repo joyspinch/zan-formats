@@ -41,7 +41,7 @@ public class MsgPackWriter {
         if (c < 16) { c = 16; }
         while (c < need) { c = c * 2; }
         byte[] grown = new byte[(int)c];
-        NativeMemory.Copy((nint)grown, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, grown, 0, len);
         buf = grown;
     }
 
@@ -226,7 +226,7 @@ public class MsgPackWriter {
             len = len + 5;
         }
         if (n > 0) {
-            NativeMemory.PutString((nint)buf, len, s, n);
+            Buffer.CopyString(s, 0, buf, len, n);
             len = len + n;
         }
     }
@@ -262,7 +262,7 @@ public class MsgPackWriter {
             len = len + 5;
         }
         if (n > 0) {
-            NativeMemory.Copy((nint)buf + len, (nint)b, n);
+            Buffer.BlockCopy(b, 0, buf, len, n);
             len = len + n;
         }
     }
@@ -294,7 +294,7 @@ public class MsgPackWriter {
             len = len + 5;
         }
         if (n > 0) {
-            NativeMemory.Copy((nint)buf + len, (nint)b, n);
+            Buffer.BlockCopy(b, 0, buf, len, n);
             len = len + n;
         }
     }
@@ -354,7 +354,7 @@ public class MsgPackWriter {
     // 取出已编码字节（复制一份）。
     public byte[] ToBytes() {
         byte[] out2 = new byte[len];
-        NativeMemory.Copy((nint)out2, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, out2, 0, len);
         return out2;
     }
 

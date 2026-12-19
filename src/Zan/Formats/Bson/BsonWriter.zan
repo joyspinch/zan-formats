@@ -43,7 +43,7 @@ public class BsonWriter {
         if (c < 16) { c = 16; }
         while (c < need) { c = c * 2; }
         byte[] grown = new byte[(int)c];
-        NativeMemory.Copy((nint)grown, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, grown, 0, len);
         buf = grown;
     }
 
@@ -80,7 +80,7 @@ public class BsonWriter {
     // 追加一段已编码字节（嵌套文档/数组整体拼接用）。
     public void RawBytes(byte[] b) {
         EnsureRoom(b.Length);
-        NativeMemory.Copy((nint)buf + len, (nint)b, b.Length);
+        Buffer.BlockCopy(b, 0, buf, len, b.Length);
         len = len + b.Length;
     }
 
@@ -110,7 +110,7 @@ public class BsonWriter {
     public byte[] ToBytes() {
         byte[] out2 = new byte[len];
         if (len > 0) {
-            NativeMemory.Copy((nint)out2, (nint)buf, len);
+            Buffer.BlockCopy(buf, 0, out2, 0, len);
         }
         return out2;
     }
@@ -123,11 +123,11 @@ public class BsonWriter {
             if (n >= BsonWriter.MaxTotalBytes) {
                 throw new BsonException("key length exceeds 512MB write limit");
             }
-            if (NativeMemory.Find((nint)s, 0, 0, n) >= 0) {
+            if (Buffer.IndexOf(s, 0, n, (byte)0) >= 0) {
                 throw new BsonException("key contains NUL: " + s);
             }
             EnsureRoom(n + 1);
-            NativeMemory.PutString((nint)buf, len, s, n);
+            Buffer.CopyString(s, 0, buf, len, n);
             len = len + n;
             buf[len] = 0;
             len = len + 1;
@@ -152,7 +152,7 @@ public class BsonWriter {
         buf[p + 2] = (byte)(slen >> 16);
         buf[p + 3] = (byte)(slen >> 24);
         if (n > 0) {
-            NativeMemory.PutString((nint)buf, p + 4, s, n);
+            Buffer.CopyString(s, 0, buf, p + 4, n);
         }
         buf[p + 4 + n] = 0;
         len = p + 5 + n;
@@ -181,7 +181,7 @@ public class BsonWriter {
         out2[1] = (byte)(total >> 8);
         out2[2] = (byte)(total >> 16);
         out2[3] = (byte)(total >> 24);
-        NativeMemory.Copy((nint)out2 + 4, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, out2, 4, len);
         out2[total - 1] = 0;
         return out2;
     }

@@ -93,7 +93,7 @@ public class BsonReader {
                 + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
         }
         byte[] out2 = new byte[n];
-        NativeMemory.Copy((nint)out2, (nint)buf + pos, n);
+        Buffer.BlockCopy(buf, pos, out2, 0, n);
         pos = pos + n;
         return out2;
     }
@@ -261,7 +261,7 @@ public class BsonReader {
         int limit = bodyEnd < len ? bodyEnd : len;
         int rem = limit - start;
         if (rem > 0) {
-            int hit = NativeMemory.Find(bp, start, 0, rem);
+            int hit = Buffer.IndexOf(buf, start, rem, (byte)0);
             if (hit >= 0) {
                 pos = hit + 1;
                 return;
@@ -278,7 +278,7 @@ public class BsonReader {
         int limit = bodyEnd < len ? bodyEnd : len;
         int rem = limit - start;
         if (rem > 0) {
-            int hit = NativeMemory.Find(bp, start, 0, rem);
+            int hit = Buffer.IndexOf(buf, start, rem, (byte)0);
             if (hit >= 0) {
                 int n = hit - start;
                 pos = hit + 1;
@@ -319,7 +319,7 @@ public class BsonReader {
         int limit = bodyEnd < len ? bodyEnd : len;
         int rem = limit - start;
         if (rem > 0) {
-            int hit = NativeMemory.Find((nint)buf, start, 0, rem);
+            int hit = Buffer.IndexOf(buf, start, rem, (byte)0);
             if (hit >= 0) {
                 string s = buf.ToStr(start, hit - start);
                 pos = hit + 1;

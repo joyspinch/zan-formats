@@ -113,7 +113,7 @@ public class CborReader {
                 + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
         }
         byte[] out2 = new byte[n];
-        NativeMemory.Copy((nint)out2, (nint)buf + pos, n);
+        Buffer.BlockCopy(buf, pos, out2, 0, n);
         pos = pos + n;
         return out2;
     }
@@ -429,12 +429,12 @@ public class CborReader {
                     if (c > (long)len) { c = (long)len; break; }
                 }
                 byte[] grown = new byte[(int)c];
-                NativeMemory.Copy((nint)grown, (nint)acc, n);
+                Buffer.BlockCopy(acc, 0, grown, 0, n);
                 acc = grown;
             }
             if (clen > 0) {
                 if (wantMajor == 3) { CheckValidUtf8(pos, clen); }
-                NativeMemory.Copy((nint)acc + n, (nint)buf + pos, clen);
+                Buffer.BlockCopy(buf, pos, acc, n, clen);
                 pos = pos + clen;
                 n = n + clen;
             }
@@ -479,11 +479,11 @@ public class CborReader {
                     if (c > (long)len) { c = (long)len; break; }
                 }
                 byte[] grown = new byte[(int)c];
-                NativeMemory.Copy((nint)grown, (nint)acc, n);
+                Buffer.BlockCopy(acc, 0, grown, 0, n);
                 acc = grown;
             }
             if (clen > 0) {
-                NativeMemory.Copy((nint)acc + n, (nint)buf + pos, clen);
+                Buffer.BlockCopy(buf, pos, acc, n, clen);
                 pos = pos + clen;
                 n = n + clen;
             }
@@ -494,7 +494,7 @@ public class CborReader {
         }
         if (n == acc.Length) { return acc; }
         byte[] out2 = new byte[n];
-        if (n > 0) { NativeMemory.Copy((nint)out2, (nint)acc, n); }
+        if (n > 0) { Buffer.BlockCopy(acc, 0, out2, 0, n); }
         return out2;
     }
 

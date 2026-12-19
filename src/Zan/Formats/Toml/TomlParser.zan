@@ -362,7 +362,7 @@ public class TomlParser {
             return JsonValue.NewInt(neg ? -fastVal : fastVal);
         }
         string tok = s.Substring(start, pos - start);
-        string t = NativeMemory.Find((nint)tok, 0, 95, tok.Length) >= 0 ? TomlParser.Strip(tok, "_") : tok;
+        string t = Buffer.IndexOf(tok, 0, tok.Length, (byte)95) >= 0 ? TomlParser.Strip(tok, "_") : tok;
         // 日期时间：以 4 位年份起头（YYYY-MM-DD...）或纯时间 HH:MM...
         if (TomlParser.DateLike(t)) { return JsonValue.NewStr(tok); }
         bool isInt = TomlParser.IntShape(t);
@@ -636,7 +636,7 @@ public class TomlParser {
     void EndOfLine(string what) {
         SkipH();
         if (CurB() == 35) {  // '#'
-            int nl = NativeMemory.Find((nint)s, pos, 10, len - pos);
+            int nl = Buffer.IndexOf(s, pos, len - pos, (byte)10);
             pos = nl < 0 ? len : nl;
         }
         if (pos >= len) { return; }
@@ -656,7 +656,7 @@ public class TomlParser {
             if (c == 32 || c == 9 || c == 10 || c == 13) {
                 pos = pos + 1;
             } else if (c == 35) {  // '#'
-                int nl = NativeMemory.Find((nint)s, pos, 10, len - pos);
+                int nl = Buffer.IndexOf(s, pos, len - pos, (byte)10);
                 pos = nl < 0 ? len : nl;
             } else {
                 return;

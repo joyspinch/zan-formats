@@ -53,7 +53,7 @@ public class CborWriter {
         }
         if (c > limit) { c = limit; }
         byte[] grown = new byte[(int)c];
-        NativeMemory.Copy((nint)grown, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, grown, 0, len);
         buf = grown;
     }
 
@@ -185,7 +185,7 @@ public class CborWriter {
         }
         int bodyPos = p + hdr;
         if (n > 0) {
-            NativeMemory.Copy((nint)buf + (nint)bodyPos, (nint)s, n);
+            Buffer.CopyString(s, 0, buf, bodyPos, n);
         }
         len = bodyPos + n;
     }
@@ -194,7 +194,6 @@ public class CborWriter {
         RawU8((3 << 5) | 31);
         int slen = s.Length;
         int off = 0;
-        nint sp = (nint)s;
         while (off < slen) {
             int n = slen - off;
             if (n > (int)CborWriter.ChunkBytes) {
@@ -208,7 +207,7 @@ public class CborWriter {
             }
             Head(3, n);
             EnsureRoom(n);
-            NativeMemory.Copy((nint)buf + len, sp + off, n);
+            Buffer.CopyString(s, off, buf, len, n);
             len = len + n;
             off = off + n;
         }
@@ -245,7 +244,7 @@ public class CborWriter {
         }
         int bodyPos = p + hdr;
         if (n > 0) {
-            NativeMemory.Copy((nint)buf + (nint)bodyPos, (nint)b, n);
+            Buffer.BlockCopy(b, 0, buf, bodyPos, n);
         }
         len = bodyPos + n;
     }
@@ -262,7 +261,7 @@ public class CborWriter {
             if (n > (int)CborWriter.ChunkBytes) { n = (int)CborWriter.ChunkBytes; }
             Head(major, n);
             EnsureRoom(n);
-            NativeMemory.Copy((nint)buf + len, (nint)b + off, n);
+            Buffer.BlockCopy(b, off, buf, len, n);
             len = len + n;
             off = off + n;
         }
@@ -322,7 +321,7 @@ public class CborWriter {
     // 取出已编码字节（复制一份）。
     public byte[] ToBytes() {
         byte[] out2 = new byte[len];
-        NativeMemory.Copy((nint)out2, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, out2, 0, len);
         return out2;
     }
 

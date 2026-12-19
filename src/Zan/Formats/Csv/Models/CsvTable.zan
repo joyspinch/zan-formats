@@ -34,7 +34,7 @@ public class CsvTable {
         int len = this.cellLen[idx];
         if (len == 0) { return ""; }
         if (len < 0) { return this.escStrings[-1 - len]; }
-        return NativeMemory.GetString(this.rawPtr, this.cellOff[idx], len);
+        return this.rawSrc.Substring(this.cellOff[idx], len);
     }
 
     internal StringView CellViewAtTapeIndex(int idx) {
@@ -173,7 +173,7 @@ public class CsvTable {
                 int idx = this.rowStarts[0] + i;
                 int len = this.cellLen[idx];
                 if (len >= 0) {
-                    if (len == name.Length && (len == 0 || NativeMemory.Compare(this.rawPtr + (nint)this.cellOff[idx], (nint)name, len) == 0)) {
+                    if (len == name.Length && (len == 0 || Buffer.SequenceEqual(this.rawSrc, this.cellOff[idx], name, 0, len))) {
                         at = i;
                         break;
                     }

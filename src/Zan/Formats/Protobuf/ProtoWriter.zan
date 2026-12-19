@@ -30,7 +30,7 @@ public class ProtoWriter {
         if (c < 16) { c = 16; }
         while (c < need) { c = c * 2; }
         byte[] grown = new byte[(int)c];
-        NativeMemory.Copy((nint)grown, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, grown, 0, len);
         buf = grown;
     }
 
@@ -136,7 +136,7 @@ public class ProtoWriter {
         int at = WriteVarintAt(len, t);
         at = WriteVarintAt(at, n);
         if (n > 0) {
-            NativeMemory.PutString((nint)buf, at, s, n);
+            Buffer.CopyString(s, 0, buf, at, n);
         }
         len = at + n;
     }
@@ -165,7 +165,7 @@ public class ProtoWriter {
         int at = WriteVarintAt(len, t);
         at = WriteVarintAt(at, count);
         if (count > 0) {
-            NativeMemory.Copy((nint)buf + at, (nint)v + offset, count);
+            Buffer.BlockCopy(v, offset, buf, at, count);
         }
         len = at + count;
     }
@@ -238,15 +238,15 @@ public class ProtoWriter {
         int lenSize = ProtoWriter.VarintSize(payload);
         int extra = lenSize - 1;
         EnsureRoom(extra);
-        // NativeMemory.Copy 具备 memmove 语义（重叠安全，SIMD 向量化搬移）。
-        NativeMemory.Copy((nint)buf + (mark + reserved + extra), (nint)buf + (mark + reserved), payload);
+        // Buffer.BlockCopy 具备 memmove 语义（重叠安全，SIMD 向量化搬移）。
+        Buffer.BlockCopy(buf, mark + reserved, buf, mark + reserved + extra, payload);
         WriteVarintAt(mark + tagSize, payload);
         len = len + extra;
     }
 
     public byte[] ToBytes() {
         byte[] out2 = new byte[len];
-        NativeMemory.Copy((nint)out2, (nint)buf, len);
+        Buffer.BlockCopy(buf, 0, out2, 0, len);
         return out2;
     }
 

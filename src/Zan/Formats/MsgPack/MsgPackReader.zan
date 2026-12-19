@@ -180,7 +180,7 @@ public class MsgPackReader {
                 + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
         }
         byte[] out2 = new byte[n];
-        NativeMemory.Copy((nint)out2, (nint)buf + pos, n);
+        Buffer.BlockCopy(buf, pos, out2, 0, n);
         pos = pos + n;
         return out2;
     }
