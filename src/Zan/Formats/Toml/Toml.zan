@@ -16,8 +16,16 @@ public class Toml {
         return TomlParser.Parse(src);
     }
 
+    public const long MaxFileBytes = 67108864L; // 64 MiB
+
     // 读取并解析文件；文件异常按 IO 异常抛，内容非法抛 TomlException。
     public static JsonValue Load(string path) {
+        if (path == null || path.Length == 0) {
+            throw new IOException("Toml.Load: path is empty");
+        }
+        if (File.zan_embed_has(path) == 0 && File.GetSize64(path) > Toml.MaxFileBytes) {
+            throw new IOException("Toml.Load: file exceeds maximum allowed size (64 MiB)");
+        }
         return Toml.Parse(File.ReadAllText(path));
     }
 
