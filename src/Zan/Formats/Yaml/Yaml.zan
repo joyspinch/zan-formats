@@ -33,7 +33,7 @@ public class Yaml {
         if (path == null || path.Length == 0) {
             throw new IOException("Yaml.Load: path is empty");
         }
-        if (File.zan_embed_has(path) == 0 && File.GetSize64(path) > Yaml.MaxFileBytes) {
+        if (File.zan_embed_has(path) == 0 && File.GetSize(path) > Yaml.MaxFileBytes) {
             throw new IOException("Yaml.Load: file exceeds maximum allowed size (64 MiB)");
         }
         return Parse(File.ReadAllText(path));
