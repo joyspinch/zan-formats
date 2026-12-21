@@ -1061,8 +1061,13 @@ public class YamlParser {
             sb.Append(Encoding.Utf8FromCodePoint(cp));
             at = at + 2;
         } else {
-            throw new YamlException("unknown escape '\\" + s.Substring(at - 1, 1)
-                + "' (line " + Convert.ToString(lastLineNo) + ")");
+            StringBuilder errSb = new StringBuilder(40);
+            errSb.Append("unknown escape '\\");
+            errSb.Append(s, at - 1, 1);
+            errSb.Append("' (line ");
+            errSb.Append(Convert.ToString(lastLineNo));
+            errSb.Append(")");
+            throw new YamlException(errSb.ToString());
         }
     }
 

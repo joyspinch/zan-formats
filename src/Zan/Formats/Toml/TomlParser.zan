@@ -718,7 +718,10 @@ public class TomlParser {
             }
             sb.Append(Encoding.Utf8FromCodePoint((int)cp));
         } else {
-            Err("unknown escape \\" + s.Substring(pos - 1, 1));
+            StringBuilder errSb = new StringBuilder(24);
+            errSb.Append("unknown escape \\");
+            errSb.Append(s, pos - 1, 1);
+            Err(errSb.ToString());
         }
     }
 
