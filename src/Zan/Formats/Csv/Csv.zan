@@ -17,8 +17,10 @@ public class Csv {
 
     private static void GrowCells(ref int[] offs, ref int[] lens, int minCap) {
         int cur = offs.Length;
-        int next = cur > 0 ? cur * 2 : 128;
-        while (next < minCap) { next = next * 2; }
+        long nextL = cur > 0 ? (long)cur * 2L : 128L;
+        while (nextL < (long)minCap) { nextL = nextL * 2L; }
+        if (nextL > 2147483647L) { nextL = (long)minCap; }
+        int next = (int)nextL;
         int[] nOffs = new int[next];
         int[] nLens = new int[next];
         if (cur > 0) {
@@ -31,9 +33,10 @@ public class Csv {
 
     private static void GrowRows(ref int[] rowStarts, int minCap) {
         int cur = rowStarts.Length;
-        int next = cur > 0 ? cur * 2 : 64;
-        while (next < minCap) { next = next * 2; }
-        int[] nRows = new int[next];
+        long nextL = cur > 0 ? (long)cur * 2L : 64L;
+        while (nextL < (long)minCap) { nextL = nextL * 2L; }
+        if (nextL > 2147483647L) { nextL = (long)minCap; }
+        int[] nRows = new int[(int)nextL];
         if (cur > 0) {
             Array.Copy(rowStarts, 0, nRows, 0, cur);
         }
