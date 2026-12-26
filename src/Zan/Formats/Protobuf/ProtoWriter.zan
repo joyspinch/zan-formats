@@ -1,4 +1,5 @@
 using System;
+using System.Interop;
 
 namespace Zan.Formats.Protobuf;
 
@@ -18,29 +19,50 @@ public class ProtoWriter {
         openMarks = null;
     }
 
+    [AlwaysInline]
     public int Length() { return len; }
 
-    void EnsureRoom(int extra) {
+    [NoInline]
+    private void GrowSlow(int extra) {
+        if (extra < 0) {
+            throw new ProtoException("invalid write size: " + Convert.ToString(extra));
+        }
         long need = (long)len + (long)extra;
         if (need > ProtoWriter.MaxTotalBytes) {
             throw new ProtoException("encoded size " + Convert.ToString(need) + " exceeds 512MB write limit");
         }
-        if (need <= buf.Length) { return; }
         long c = (long)buf.Length * 2;
         if (c < 16) { c = 16; }
         while (c < need) { c = c * 2; }
+        if (c > ProtoWriter.MaxTotalBytes) { c = ProtoWriter.MaxTotalBytes; }
         byte[] grown = new byte[(int)c];
-        Buffer.BlockCopy(buf, 0, grown, 0, len);
+        if (len > 0) {
+            NativeMemory.Copy((nint)grown, (nint)buf, len);
+        }
         buf = grown;
     }
 
+    [AlwaysInline]
+    void EnsureRoom(int extra) {
+        if ((uint)extra > (uint)(buf.Length - len)) {
+            GrowSlow(extra);
+        }
+    }
+
+    [NoInline]
+    private static void ThrowFieldOutOfRange(int field) {
+        throw new ProtoException("field number out of range: " + Convert.ToString(field));
+    }
+
+    [AlwaysInline]
     public static long Tag(int field, int wire) {
         if (field < 1 || field > 536870911) {
-            throw new ProtoException("field number out of range: " + Convert.ToString(field));
+            ProtoWriter.ThrowFieldOutOfRange(field);
         }
         return ((long)field << 3) | (long)wire;
     }
 
+    [AlwaysInline]
     public void RawU8(int b) {
         EnsureRoom(1);
         buf[len] = (byte)b;
@@ -48,30 +70,61 @@ public class ProtoWriter {
     }
 
     static int VarintSize(long v) {
-        int n = 1;
-        long x = v;
-        while ((x & -128) != 0) {
+        ulong u = unchecked((ulong)v);
+        if (u < 128UL) { return 1; }
+        if (u < 16384UL) { return 2; }
+        int n = 2;
+        u = u >> 14;
+        while (u >= 128UL) {
             n = n + 1;
-            x = (x >> 7) & 144115188075855871;  // 清算术右移符号扩展位
+            u = u >> 7;
         }
-        return n;
+        return n + 1;
     }
 
+    [AlwaysInline]
     int WriteVarintAt(int at, long v) {
-        long x = v;
-        while ((x & -128) != 0) {
-            buf[at] = (byte)((x & 127) | 128);
-            at = at + 1;
-            x = (x >> 7) & 144115188075855871;
+        ulong u = unchecked((ulong)v);
+        nint dst = (nint)buf + (nint)at;
+        if (u < 128UL) {
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)u);
+            return at + 1;
         }
-        buf[at] = (byte)(x & 127);
+        if (u < 16384UL) {
+            NativeMemory.WriteUnaligned<ushort>(dst, (ushort)((u & 127UL) | 128UL | ((u >> 7) << 8)));
+            return at + 2;
+        }
+        return WriteVarintMulti(at, u);
+    }
+
+    [NoInline]
+    private int WriteVarintMulti(int at, ulong u) {
+        nint basePtr = (nint)buf;
+        while ((u & ~127UL) != 0UL) {
+            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)at, (byte)((u & 127UL) | 128UL));
+            at = at + 1;
+            u = u >> 7;
+        }
+        NativeMemory.WriteUnaligned<byte>(basePtr + (nint)at, (byte)u);
         return at + 1;
+    }
+
+    [AlwaysInline]
+    private int WriteTagAt(int at, int field, int wire) {
+        if (field < 1 || field > 536870911) {
+            ProtoWriter.ThrowFieldOutOfRange(field);
+        }
+        if (field <= 15) {
+            NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)at, (byte)((field << 3) | wire));
+            return at + 1;
+        }
+        return WriteVarintAt(at, ((long)field << 3) | (long)wire);
     }
 
     public void RawVarint(long v) {
         if (v >= 0 && v < 128) {
             EnsureRoom(1);
-            buf[len] = (byte)v;
+            NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)len, (byte)v);
             len = len + 1;
             return;
         }
@@ -81,23 +134,13 @@ public class ProtoWriter {
 
     public void RawFixed64(long v) {
         EnsureRoom(8);
-        buf[len] = (byte)v;
-        buf[len + 1] = (byte)(v >> 8);
-        buf[len + 2] = (byte)(v >> 16);
-        buf[len + 3] = (byte)(v >> 24);
-        buf[len + 4] = (byte)(v >> 32);
-        buf[len + 5] = (byte)(v >> 40);
-        buf[len + 6] = (byte)(v >> 48);
-        buf[len + 7] = (byte)(v >> 56);
+        NativeMemory.WriteUnaligned<long>((nint)buf + (nint)len, v);
         len = len + 8;
     }
 
     public void RawFixed32(long v) {
         EnsureRoom(4);
-        buf[len] = (byte)v;
-        buf[len + 1] = (byte)(v >> 8);
-        buf[len + 2] = (byte)(v >> 16);
-        buf[len + 3] = (byte)(v >> 24);
+        NativeMemory.WriteUnaligned<uint>((nint)buf + (nint)len, unchecked((uint)v));
         len = len + 4;
     }
 
@@ -109,10 +152,8 @@ public class ProtoWriter {
     public void WriteEnum(int field, int v) { WriteVarint(field, v); }
 
     public void WriteVarint(int field, long v) {
-        long t = Tag(field, 0);
-        int need = ProtoWriter.VarintSize(t) + ProtoWriter.VarintSize(v);
-        EnsureRoom(need);
-        int at = WriteVarintAt(len, t);
+        EnsureRoom(15);
+        int at = WriteTagAt(len, field, 0);
         len = WriteVarintAt(at, v);
     }
 
@@ -127,16 +168,22 @@ public class ProtoWriter {
     public void WriteString(int field, string s) {
         if (s == null) { throw new ProtoException("null string payload"); }
         int n = s.Length;
-        long t = Tag(field, 2);
-        long need = (long)ProtoWriter.VarintSize(t) + (long)ProtoWriter.VarintSize(n) + (long)n;
-        if (need > ProtoWriter.MaxTotalBytes - (long)len) {
-            throw new ProtoException("encoded size exceeds 512MB write limit");
+        if (field < 1 || field > 536870911) {
+            ProtoWriter.ThrowFieldOutOfRange(field);
         }
-        EnsureRoom((int)need);
-        int at = WriteVarintAt(len, t);
+        if ((long)n + 15L > ProtoWriter.MaxTotalBytes - (long)len) {
+            long exactNeed = (long)ProtoWriter.VarintSize(((long)field << 3) | 2L) + (long)ProtoWriter.VarintSize(n) + (long)n;
+            if (exactNeed > ProtoWriter.MaxTotalBytes - (long)len) {
+                throw new ProtoException("encoded size exceeds 512MB write limit");
+            }
+            EnsureRoom((int)exactNeed);
+        } else {
+            EnsureRoom(15 + n);
+        }
+        int at = WriteTagAt(len, field, 2);
         at = WriteVarintAt(at, n);
         if (n > 0) {
-            Buffer.CopyString(s, 0, buf, at, n);
+            NativeMemory.Copy((nint)buf + (nint)at, (nint)s, n);
         }
         len = at + n;
     }
@@ -156,62 +203,63 @@ public class ProtoWriter {
         if (offset < 0 || count < 0 || count > v.Length - offset) {
             throw new ProtoException("bytes slice out of range");
         }
-        long t = Tag(field, 2);
-        long need = (long)ProtoWriter.VarintSize(t) + (long)ProtoWriter.VarintSize(count) + (long)count;
-        if (need > ProtoWriter.MaxTotalBytes - (long)len) {
-            throw new ProtoException("encoded size exceeds 512MB write limit");
+        if (field < 1 || field > 536870911) {
+            ProtoWriter.ThrowFieldOutOfRange(field);
         }
-        EnsureRoom((int)need);
-        int at = WriteVarintAt(len, t);
+        if ((long)count + 15L > ProtoWriter.MaxTotalBytes - (long)len) {
+            long exactNeed = (long)ProtoWriter.VarintSize(((long)field << 3) | 2L) + (long)ProtoWriter.VarintSize(count) + (long)count;
+            if (exactNeed > ProtoWriter.MaxTotalBytes - (long)len) {
+                throw new ProtoException("encoded size exceeds 512MB write limit");
+            }
+            EnsureRoom((int)exactNeed);
+        } else {
+            EnsureRoom(15 + count);
+        }
+        int at = WriteTagAt(len, field, 2);
         at = WriteVarintAt(at, count);
         if (count > 0) {
-            Buffer.BlockCopy(v, offset, buf, at, count);
+            NativeMemory.Copy((nint)buf + (nint)at, (nint)v + (nint)offset, count);
         }
         len = at + count;
     }
 
     public void WriteFixed64(int field, long v) {
-        long t = Tag(field, 1);
-        int need = ProtoWriter.VarintSize(t) + 8;
-        EnsureRoom(need);
-        int at = WriteVarintAt(len, t);
-        buf[at] = (byte)v;
-        buf[at + 1] = (byte)(v >> 8);
-        buf[at + 2] = (byte)(v >> 16);
-        buf[at + 3] = (byte)(v >> 24);
-        buf[at + 4] = (byte)(v >> 32);
-        buf[at + 5] = (byte)(v >> 40);
-        buf[at + 6] = (byte)(v >> 48);
-        buf[at + 7] = (byte)(v >> 56);
+        EnsureRoom(13);
+        int at = WriteTagAt(len, field, 1);
+        NativeMemory.WriteUnaligned<long>((nint)buf + (nint)at, v);
         len = at + 8;
     }
 
     public void WriteFixed32(int field, long v) {
-        long t = Tag(field, 5);
-        int need = ProtoWriter.VarintSize(t) + 4;
-        EnsureRoom(need);
-        int at = WriteVarintAt(len, t);
-        buf[at] = (byte)v;
-        buf[at + 1] = (byte)(v >> 8);
-        buf[at + 2] = (byte)(v >> 16);
-        buf[at + 3] = (byte)(v >> 24);
+        EnsureRoom(9);
+        int at = WriteTagAt(len, field, 5);
+        NativeMemory.WriteUnaligned<uint>((nint)buf + (nint)at, unchecked((uint)v));
         len = at + 4;
     }
 
     public void WriteDouble(int field, double v) { WriteFixed64(field, DoubleBits(v)); }
 
     public int BeginMessage(int field) {
-        long tag = Tag(field, 2);
+        if (field < 1 || field > 536870911) {
+            ProtoWriter.ThrowFieldOutOfRange(field);
+        }
         if (openFields == null) {
             openFields = new List<int>();
             openMarks = new List<int>();
         }
         int mark = len;
-        int reserved = ProtoWriter.VarintSize(tag) + 1;
-        EnsureRoom(reserved);
-        int at = WriteVarintAt(mark, tag);
-        buf[at] = 0;
-        len = mark + reserved;
+        if (field <= 15) {
+            EnsureRoom(2);
+            NativeMemory.WriteUnaligned<ushort>((nint)buf + (nint)mark, (ushort)((field << 3) | 2));
+            len = mark + 2;
+        } else {
+            long tag = ((long)field << 3) | 2L;
+            int reserved = ProtoWriter.VarintSize(tag) + 1;
+            EnsureRoom(reserved);
+            int at = WriteVarintAt(mark, tag);
+            buf[at] = 0;
+            len = mark + reserved;
+        }
         openFields.Add(field);
         openMarks.Add(mark);
         return mark;
@@ -226,8 +274,7 @@ public class ProtoWriter {
         int mark = openMarks[n - 1];
         openFields.RemoveAt(n - 1);
         openMarks.RemoveAt(n - 1);
-        long tag = Tag(field, 2);
-        int tagSize = ProtoWriter.VarintSize(tag);
+        int tagSize = field <= 15 ? 1 : ProtoWriter.VarintSize(((long)field << 3) | 2L);
         int reserved = tagSize + 1;
         int payload = len - (mark + reserved);
         if (payload < 128) {
@@ -246,7 +293,9 @@ public class ProtoWriter {
 
     public byte[] ToBytes() {
         byte[] out2 = new byte[len];
-        Buffer.BlockCopy(buf, 0, out2, 0, len);
+        if (len > 0) {
+            NativeMemory.Copy((nint)out2, (nint)buf, len);
+        }
         return out2;
     }
 

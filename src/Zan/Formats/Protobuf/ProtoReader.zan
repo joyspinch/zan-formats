@@ -1,4 +1,5 @@
 using System;
+using System.Interop;
 
 namespace Zan.Formats.Protobuf;
 
@@ -36,58 +37,122 @@ public class ProtoReader {
     }
 
     // 当前字段号（Next 为真时有效）。
+    [AlwaysInline]
     public int FieldNumber() { return curField; }
     // 当前 wire type（0 varint / 1 fixed64 / 2 len / 5 fixed32）。
+    [AlwaysInline]
     public int WireType() { return curWire; }
+
+    [NoInline]
+    private void ThrowFieldZero() {
+        throw new ProtoException("field number 0 at byte " + Convert.ToString(pos));
+    }
+
+    [NoInline]
+    private static void ThrowFieldOutOfRange(long f) {
+        throw new ProtoException("field number out of range: " + Convert.ToString(f));
+    }
+
+    [NoInline]
+    private void ThrowLenOverflow(long v) {
+        throw new ProtoException("length-delimited length "
+            + Convert.ToString(v) + " exceeds 32-bit range at byte "
+            + Convert.ToString(pos));
+    }
+
+    [NoInline]
+    private void ThrowTruncated(int n) {
+        throw new ProtoException("truncated at byte "
+            + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
+    }
+
+    [NoInline]
+    private void ThrowWireMismatch(int want, string what) {
+        throw new ProtoException("wire type mismatch: expected "
+            + what + " (" + Convert.ToString(want) + "), got "
+            + Convert.ToString(curWire) + " for field "
+            + Convert.ToString(curField));
+    }
 
     // 前进到下一个字段；输入耗尽返回假。tag 非法（字段号
     // 0、超 2^29-1 或 varint 截断）即抛 ProtoException。
+    [AlwaysInline]
     public bool Next() {
-        if (pos >= len) { return false; }
-        long tag = ReadVarint();
+        int p = pos;
+        if (p >= len) { return false; }
+        int b0 = NativeMemory.ReadUnaligned<byte>((nint)buf + (nint)p) & 255;
+        if (b0 < 128) {
+            int f = b0 >> 3;
+            pos = p + 1;
+            if (f == 0) { ThrowFieldZero(); }
+            curField = f;
+            curWire = b0 & 7;
+            return true;
+        }
+        return NextSlow();
+    }
+
+    [NoInline]
+    private bool NextSlow() {
+        long tag = ReadVarintSlow();
         curField = FieldOf(tag);
         curWire = (int)(tag & 7);
         if (curField == 0) {
-            throw new ProtoException("field number 0 at byte "
-                + Convert.ToString(pos));
+            ThrowFieldZero();
         }
         return true;
     }
 
     // tag 高位 → 字段号，拒绝 > 536870911（对齐写侧 Tag 的上限）：
     // 直接 (int)(tag >> 3) 截断会把畸形大 tag 静默变成合法小字段号。
+    [AlwaysInline]
     public static int FieldOf(long tag) {
         long f = tag >> 3;
         if (f < 0 || f > 536870911) {
-            throw new ProtoException("field number out of range: "
-                + Convert.ToString(f));
+            ProtoReader.ThrowFieldOutOfRange(f);
         }
         return (int)f;
     }
 
     // 长度界定字段的 varint 长度 → int：> int.Max 即抛。直接 (int)
     // 截断会把 2^32 静默变成 0，把截断的载荷当空字段收下。
+    [AlwaysInline]
     public int LenOf(long v) {
-        if (v < 0 || v > 2147483647) {
-            throw new ProtoException("length-delimited length "
-                + Convert.ToString(v) + " exceeds 32-bit range at byte "
-                + Convert.ToString(pos));
+        if ((ulong)v > 2147483647UL) {
+            ThrowLenOverflow(v);
         }
         return (int)v;
     }
 
+    [AlwaysInline]
     public long ReadVarint() {
-        if (pos < len) {
-            int b0 = buf[pos] & 255;
+        int p = pos;
+        int l = len;
+        if (p < l) {
+            nint ptr = (nint)buf + (nint)p;
+            int b0 = NativeMemory.ReadUnaligned<byte>(ptr) & 255;
             if (b0 < 128) {
-                pos = pos + 1;
+                pos = p + 1;
                 return (long)b0;
             }
+            if (p + 1 < l) {
+                int b1 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)1) & 255;
+                if (b1 < 128) {
+                    pos = p + 2;
+                    return (long)((b0 & 127) | (b1 << 7));
+                }
+            }
         }
+        return ReadVarintSlow();
+    }
+
+    [NoInline]
+    private long ReadVarintSlow() {
         long result = 0;
         int shift = 0;
+        nint basePtr = (nint)buf;
         while (pos < len) {
-            int b = buf[pos] & 255;
+            int b = NativeMemory.ReadUnaligned<byte>(basePtr + (nint)pos) & 255;
             pos = pos + 1;
             result = result + ((long)(b & 127) << shift);
             if ((b & 128) == 0) {
@@ -107,17 +172,18 @@ public class ProtoReader {
             + Convert.ToString(pos));
     }
 
+    [AlwaysInline]
     public void Need(int n) {
-        // 用减法比较：pos + n 在极端 varint 长度下会溢出 int 绕过检查。
-        if (n < 0 || n > len - pos) {
-            throw new ProtoException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
+        // 用无符号比较同时覆盖 n < 0 与 n > len - pos。
+        if ((uint)n > (uint)(len - pos)) {
+            ThrowTruncated(n);
         }
     }
 
     // ===== 按当前字段读值（调用方按自己的 schema 选） =====
 
     // varint 字段原始 64 位（int64/uint64/bool/enum 共用）。
+    [AlwaysInline]
     public long ReadVarintField() {
         ExpectWire(0, "varint");
         return ReadVarint();
@@ -125,76 +191,77 @@ public class ProtoReader {
 
     // int32 字段：截断到低 32 位二补码（规范行为——编码侧负数是
     // 10 字节 64 位形态，读取按 int32 解释）。
+    [AlwaysInline]
     public int ReadInt32() {
         return (int)ReadVarintField();
     }
 
     // int64 字段。
+    [AlwaysInline]
     public long ReadInt64() {
         return ReadVarintField();
     }
 
     // uint32 字段（0..4294967295）。
+    [AlwaysInline]
     public long ReadUint32() {
         return ReadVarintField() & 4294967295;
     }
 
     // uint64 字段。
+    [AlwaysInline]
     public long ReadUint64() {
         return ReadVarintField();
     }
 
     // bool 字段。
+    [AlwaysInline]
     public bool ReadBool() {
         return ReadVarintField() != 0;
     }
 
     // enum 字段（int32 形态）。
+    [AlwaysInline]
     public int ReadEnum() {
         return (int)ReadVarintField();
     }
 
     // sint32 字段：ZigZag 逆映射。
+    [AlwaysInline]
     public int ReadSint32() {
         long z = ReadVarintField();
         return (int)(((z >> 1) & 2147483647) ^ (0 - (z & 1)));
     }
 
     // sint64 字段：ZigZag 逆映射（逻辑右移清符号扩展）。
+    [AlwaysInline]
     public long ReadSint64() {
         long z = ReadVarintField();
         return ((z >> 1) & 9223372036854775807) ^ (0 - (z & 1));
     }
 
     // fixed64 字段（小端 64 位）。
+    [AlwaysInline]
     public long ReadFixed64() {
         ExpectWire(1, "fixed64");
         Need(8);
-        long v = ((long)(buf[pos] & 255))
-            | ((long)(buf[pos + 1] & 255) << 8)
-            | ((long)(buf[pos + 2] & 255) << 16)
-            | ((long)(buf[pos + 3] & 255) << 24)
-            | ((long)(buf[pos + 4] & 255) << 32)
-            | ((long)(buf[pos + 5] & 255) << 40)
-            | ((long)(buf[pos + 6] & 255) << 48)
-            | ((long)(buf[pos + 7] & 255) << 56);
+        long v = NativeMemory.ReadUnaligned<long>((nint)buf + (nint)pos);
         pos = pos + 8;
         return v;
     }
 
     // fixed32 字段（小端 32 位）。
+    [AlwaysInline]
     public long ReadFixed32() {
         ExpectWire(5, "fixed32");
         Need(4);
-        long v = ((long)(buf[pos] & 255))
-            | ((long)(buf[pos + 1] & 255) << 8)
-            | ((long)(buf[pos + 2] & 255) << 16)
-            | ((long)(buf[pos + 3] & 255) << 24);
+        long v = (long)NativeMemory.ReadUnaligned<uint>((nint)buf + (nint)pos);
         pos = pos + 4;
         return v;
     }
 
     // double 字段。
+    [AlwaysInline]
     public double ReadDouble() {
         return BitsDouble(ReadFixed64());
     }
@@ -216,7 +283,9 @@ public class ProtoReader {
         int n = LenOf(ReadVarint());
         Need(n);
         byte[] out2 = new byte[n];
-        Buffer.BlockCopy(buf, pos, out2, 0, n);
+        if (n > 0) {
+            NativeMemory.Copy((nint)out2, (nint)buf + (nint)pos, n);
+        }
         pos = pos + n;
         return out2;
     }
@@ -289,18 +358,17 @@ public class ProtoReader {
         }
     }
 
+    [AlwaysInline]
     public void ExpectWire(int want, string what) {
         if (curWire != want) {
-            throw new ProtoException("wire type mismatch: expected "
-                + what + " (" + Convert.ToString(want) + "), got "
-                + Convert.ToString(curWire) + " for field "
-                + Convert.ToString(curField));
+            ThrowWireMismatch(want, what);
         }
     }
 
     // 由 IEEE-754 位模式还原 double：编译器内建 bitcast
     // （NativeMemory.AsF64，零开销、逐位精确——次正规/±∞/NaN/-0.0
     // 原位还原）。取代旧逐位累加。float32 家族走 BitsSingle。
+    [AlwaysInline]
     private static double BitsDouble(long bits) {
         return NativeMemory.AsF64(bits);
     }
