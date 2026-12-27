@@ -1,5 +1,7 @@
 using System;
 using System.Buffers.Binary;
+using System.Interop;
+using System.Numerics;
 using Zan.Json;
 
 namespace Zan.Formats.Cbor;
@@ -39,96 +41,117 @@ public class CborReader {
         keyCache = null;
     }
 
-    public int U8() {
-        int p = pos;
-        if (p >= len) {
-            throw new CborException("truncated at byte "
-                + Convert.ToString(p));
-        }
-        pos = p + 1;
-        return buf[p] & 255;
+    [NoInline]
+    private void ThrowTruncated() {
+        throw new CborException("truncated at byte " + Convert.ToString(pos));
     }
 
+    [NoInline]
+    private void ThrowTruncatedNeed(int n) {
+        throw new CborException("truncated at byte "
+            + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
+    }
+
+    [NoInline]
+    private void ThrowNestingTooDeep() {
+        throw new CborException("nesting too deep at byte " + Convert.ToString(pos));
+    }
+
+    [NoInline]
+    private void ThrowReservedAi(int ai) {
+        throw new CborException("reserved additional info "
+            + Convert.ToString(ai) + " at byte " + Convert.ToString(pos));
+    }
+
+    [NoInline]
+    private void ThrowLengthLimit(long v) {
+        throw new CborException("length " + Convert.ToString(v)
+            + " exceeds 512MB limit at byte " + Convert.ToString(pos));
+    }
+
+    [AlwaysInline]
+    public int U8() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        pos = p + 1;
+        return NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+    }
+
+    [AlwaysInline]
     public int U16BE() {
         int p = pos;
-        if (len - p < 2) { throw new CborException("truncated at byte " + Convert.ToString(p)); }
-        int v = ((buf[p] & 255) << 8) | (buf[p + 1] & 255);
+        if (len - p < 2) { ThrowTruncated(); }
+        int v = (int)BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<ushort>(bufPtr + (nint)p));
         pos = p + 2;
         return v;
     }
 
+    [AlwaysInline]
     public long U32BE() {
         int p = pos;
-        if (len - p < 4) { throw new CborException("truncated at byte " + Convert.ToString(p)); }
-        long v = ((long)(buf[p] & 255) << 24)
-            | ((long)(buf[p + 1] & 255) << 16)
-            | ((long)(buf[p + 2] & 255) << 8)
-            | (long)(buf[p + 3] & 255);
+        if (len - p < 4) { ThrowTruncated(); }
+        long v = (long)BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>(bufPtr + (nint)p));
         pos = p + 4;
         return v;
     }
 
+    [AlwaysInline]
     public long U64BE() {
         int p = pos;
-        if (len - p < 8) { throw new CborException("truncated at byte " + Convert.ToString(p)); }
-        long v = ((long)(buf[p] & 255) << 56)
-            | ((long)(buf[p + 1] & 255) << 48)
-            | ((long)(buf[p + 2] & 255) << 40)
-            | ((long)(buf[p + 3] & 255) << 32)
-            | ((long)(buf[p + 4] & 255) << 24)
-            | ((long)(buf[p + 5] & 255) << 16)
-            | ((long)(buf[p + 6] & 255) << 8)
-            | (long)(buf[p + 7] & 255);
+        if (len - p < 8) { ThrowTruncated(); }
+        long v = BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<long>(bufPtr + (nint)p));
         pos = p + 8;
         return v;
     }
 
     // 读 argument（additional info 0-27；24-31 保留）。返回值带
     // 独立码 31（indefinite）时由调用方分支。
+    [AlwaysInline]
     public long Arg(int ai) {
         if (ai < 24) { return ai; }
         if (ai == 24) { return U8(); }
         if (ai == 25) { return U16BE(); }
         if (ai == 26) { return U32BE(); }
         if (ai == 27) { return U64BE(); }
-        throw new CborException("reserved additional info "
-            + Convert.ToString(ai) + " at byte " + Convert.ToString(pos));
+        ThrowReservedAi(ai);
+        return 0;
     }
 
     // 定长 argument → int 长度/元素数：>512MB（对齐 MsgPack/BSON
     // 读侧载荷上限；输入缓冲本身不超过 2^31，合法值不可能触线）
     // 即抛。直接 (int) 截断会把 2^32+5 静默变成 5，把畸形流"解析"
     // 成错误但合法的结果。
+    [AlwaysInline]
     public int ArgLen(long v) {
-        if (v < 0 || v > 536870912) {
-            throw new CborException("length " + Convert.ToString(v)
-                + " exceeds 512MB limit at byte " + Convert.ToString(pos));
-        }
+        if ((ulong)v > 536870912UL) { ThrowLengthLimit(v); }
         return (int)v;
     }
 
     public byte[] Take(int n) {
-        if (n < 0 || n > len - pos) {
-            throw new CborException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
+        if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); }
         byte[] out2 = new byte[n];
-        Buffer.BlockCopy(buf, pos, out2, 0, n);
+        if (n > 0) {
+            NativeMemory.Copy((nint)out2, bufPtr + (nint)pos, n);
+        }
         pos = pos + n;
         return out2;
     }
 
     private void CheckValidUtf8(int st, int n) {
-        Span<byte> b = new Span<byte>((nint)buf + (nint)st, n);
+        nint ptr = bufPtr + (nint)st;
         int i = 0;
         while (i < n) {
-            int c0 = b[i] & 255;
+            while (i + 8 <= n && (NativeMemory.ReadUnaligned<ulong>(ptr + (nint)i) & 0x8080808080808080UL) == 0UL) {
+                i = i + 8;
+            }
+            if (i >= n) { return; }
+            int c0 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)i) & 255;
             if (c0 < 128) { i = i + 1; continue; }
             if (c0 < 194 || c0 > 244) {
                 throw new CborException("invalid UTF-8 byte in text string at byte " + Convert.ToString(st + i));
             }
             if (c0 < 224) {
-                if (i + 1 >= n || (b[i + 1] & 192) != 128) {
+                if (i + 1 >= n || (NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 1)) & 192) != 128) {
                     throw new CborException("invalid UTF-8 sequence in text string at byte " + Convert.ToString(st + i));
                 }
                 i = i + 2;
@@ -136,8 +159,8 @@ public class CborReader {
                 if (i + 2 >= n) {
                     throw new CborException("truncated UTF-8 sequence in text string at byte " + Convert.ToString(st + i));
                 }
-                int c1 = b[i + 1] & 255;
-                int c2 = b[i + 2] & 255;
+                int c1 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 1)) & 255;
+                int c2 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 2)) & 255;
                 if ((c1 & 192) != 128 || (c2 & 192) != 128) {
                     throw new CborException("invalid UTF-8 continuation byte at byte " + Convert.ToString(st + i));
                 }
@@ -149,9 +172,9 @@ public class CborReader {
                 if (i + 3 >= n) {
                     throw new CborException("truncated UTF-8 sequence in text string at byte " + Convert.ToString(st + i));
                 }
-                int c1 = b[i + 1] & 255;
-                int c2 = b[i + 2] & 255;
-                int c3 = b[i + 3] & 255;
+                int c1 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 1)) & 255;
+                int c2 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 2)) & 255;
+                int c3 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 3)) & 255;
                 if ((c1 & 192) != 128 || (c2 & 192) != 128 || (c3 & 192) != 128) {
                     throw new CborException("invalid UTF-8 continuation byte at byte " + Convert.ToString(st + i));
                 }
@@ -164,36 +187,29 @@ public class CborReader {
     }
 
     public string TakeStr(int n) {
-        if (n < 0 || n > len - pos) {
-            throw new CborException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
+        int p = pos;
+        if ((uint)n > (uint)(len - p)) { ThrowTruncatedNeed(n); }
         if (n == 0) { return ""; }
-        CheckValidUtf8(pos, n);
-        string s = buf.ToStr(pos, n);
-        pos = pos + n;
+        CheckValidUtf8(p, n);
+        string s = buf.ToStr(p, n);
+        pos = p + n;
         return s;
     }
 
     // 定长 byte string 直接 UTF-8 解码，消除中间 byte[] 拷贝。
     public string TakeUtf8(int n) {
-        if (n < 0 || n > len - pos) {
-            throw new CborException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
+        int p = pos;
+        if ((uint)n > (uint)(len - p)) { ThrowTruncatedNeed(n); }
         if (n == 0) { return ""; }
-        string s = Encoding.GetString(buf, pos, n);
-        pos = pos + n;
+        string s = Encoding.GetString(buf, p, n);
+        pos = p + n;
         return s;
     }
 
-    // 短 map 键直映缓存（128 槽，FNV-1a 32 + Span 逐字节精确验证），同构对象数组免重复分配键字符串。
+    // 短 map 键直映缓存（128 槽，FNV-1a 32 + 8 字节非对齐精确验证），同构对象数组免重复分配键字符串。
     string TakeCachedKey(int n) {
         int p = pos;
-        if (n < 0 || n > len - p) {
-            throw new CborException("truncated at byte "
-                + Convert.ToString(p) + " (need " + Convert.ToString(n) + ")");
-        }
+        if ((uint)n > (uint)(len - p)) { ThrowTruncatedNeed(n); }
         if (n == 0) { return ""; }
         if (n > 32) {
             CheckValidUtf8(p, n);
@@ -206,28 +222,44 @@ public class CborReader {
             kc = new string[128];
             keyCache = kc;
         }
-        Span<byte> b = new Span<byte>((nint)buf, len);
+        nint ptr = bufPtr + (nint)p;
         uint h = 2166136261U;
-        bool hasNonAscii = false;
-        for (int i = 0; i < n; i = i + 1) {
-            int bv = b[p + i] & 255;
-            if (bv >= 128) { hasNonAscii = true; }
-            h = (h ^ (uint)bv) * 16777619U;
+        int orBits = 0;
+        unchecked {
+            for (int i = 0; i < n; i = i + 1) {
+                int bv = NativeMemory.ReadUnaligned<byte>(ptr + (nint)i) & 255;
+                orBits = orBits | bv;
+                h = (h ^ (uint)bv) * 16777619U;
+            }
         }
         int slot = (int)(h & 127U);
         string cached = kc[slot];
         if (cached != null && cached.Length == n) {
-            Span<byte> cb = new Span<byte>((nint)cached, n);
+            nint cptr = (nint)cached;
             bool eq = true;
-            for (int i = 0; i < n; i = i + 1) {
-                if (b[p + i] != cb[i]) { eq = false; break; }
+            int j = 0;
+            while (j + 8 <= n) {
+                if (NativeMemory.ReadUnaligned<ulong>(ptr + (nint)j) != NativeMemory.ReadUnaligned<ulong>(cptr + (nint)j)) {
+                    eq = false;
+                    break;
+                }
+                j = j + 8;
+            }
+            if (eq) {
+                while (j < n) {
+                    if (NativeMemory.ReadUnaligned<byte>(ptr + (nint)j) != NativeMemory.ReadUnaligned<byte>(cptr + (nint)j)) {
+                        eq = false;
+                        break;
+                    }
+                    j = j + 1;
+                }
             }
             if (eq) {
                 pos = p + n;
                 return cached;
             }
         }
-        if (hasNonAscii) { CheckValidUtf8(p, n); }
+        if ((orBits & 128) != 0) { CheckValidUtf8(p, n); }
         string fresh = buf.ToStr(p, n);
         kc[slot] = fresh;
         pos = p + n;
@@ -236,16 +268,10 @@ public class CborReader {
 
     // 读一个完整值（深度上限 512）。
     public JsonValue ReadValue(int depth) {
-        if (depth > 512) {
-            throw new CborException("nesting too deep at byte "
-                + Convert.ToString(pos));
-        }
+        if (depth > 512) { ThrowNestingTooDeep(); }
         int p = pos;
-        if (p >= len) {
-            throw new CborException("truncated at byte " + Convert.ToString(p));
-        }
-        Span<byte> b = new Span<byte>((nint)buf, len);
-        int ib = b[p];
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
         pos = p + 1;
         int major = ib >> 5;
         int ai = ib & 31;
@@ -297,8 +323,8 @@ public class CborReader {
             int n = ai < 24 ? ai : ArgLen(Arg(ai));
             int rem = len - pos;
             int cap = n < rem ? n : rem;
-            if (cap > 0) { arr.items.Reserve(cap); }
             List<JsonValue> items = arr.items;
+            if (cap > 0) { items.Reserve(cap); }
             for (int i = 0; i < n; i = i + 1) {
                 items.Add(ReadValue(depth + 1));
             }
@@ -323,42 +349,44 @@ public class CborReader {
 
     // 新建对象快速写入并去重（小对象线性扫描、大对象转 keyIndex，避开重复键且零 CheckCycle 开销）。
     private static void SetObjField(JsonValue obj, string key, JsonValue val) {
+        List<string> ks = obj.keys;
+        List<JsonValue> vs = obj.vals;
         if (obj.keyIndex != null) {
             int existing = 0;
             if (obj.keyIndex.TryGetValue(key, out existing)) {
-                obj.vals[existing] = val;
+                vs[existing] = val;
                 return;
             }
-            int ni = obj.keys.Count;
-            obj.keys.Add(key);
-            obj.vals.Add(val);
+            int ni = ks.Count;
+            ks.Add(key);
+            vs.Add(val);
             obj.keyIndex[key] = ni;
             return;
         }
-        int cnt = obj.keys.Count;
+        int cnt = ks.Count;
         if (cnt < 8) {
             for (int i = 0; i < cnt; i = i + 1) {
-                if (obj.keys[i] == key) {
-                    obj.vals[i] = val;
+                if (ks[i] == key) {
+                    vs[i] = val;
                     return;
                 }
             }
-            obj.keys.Add(key);
-            obj.vals.Add(val);
+            ks.Add(key);
+            vs.Add(val);
             return;
         }
         Dict<string, int> idx = new Dict<string, int>();
         for (int i = 0; i < cnt; i = i + 1) {
-            idx[obj.keys[i]] = i;
+            idx[ks[i]] = i;
         }
         obj.keyIndex = idx;
         int ex2 = 0;
         if (idx.TryGetValue(key, out ex2)) {
-            obj.vals[ex2] = val;
+            vs[ex2] = val;
             return;
         }
-        obj.keys.Add(key);
-        obj.vals.Add(val);
+        ks.Add(key);
+        vs.Add(val);
         idx[key] = cnt;
     }
 
@@ -367,8 +395,7 @@ public class CborReader {
     public void PutEntry(JsonValue obj, int depth) {
         int p = pos;
         if (depth + 1 <= 512 && p < len) {
-            Span<byte> b = new Span<byte>((nint)buf, len);
-            int ib = b[p];
+            int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
             if ((ib >> 5) == 3) {
                 int ai = ib & 31;
                 if (ai != 31) {
@@ -404,7 +431,7 @@ public class CborReader {
         int n = 0;
         bool closed = false;
         while (pos < len) {
-            int ib = buf[pos] & 255;
+            int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)pos) & 255;
             pos = pos + 1;  // 消费块头字节
             if (ib == 255) { closed = true; break; }  // break
             int major = ib >> 5;
@@ -434,7 +461,7 @@ public class CborReader {
             }
             if (clen > 0) {
                 if (wantMajor == 3) { CheckValidUtf8(pos, clen); }
-                Buffer.BlockCopy(buf, pos, acc, n, clen);
+                NativeMemory.Copy((nint)acc + (nint)n, bufPtr + (nint)pos, clen);
                 pos = pos + clen;
                 n = n + clen;
             }
@@ -453,7 +480,7 @@ public class CborReader {
         int n = 0;
         bool closed = false;
         while (pos < len) {
-            int ib = buf[pos] & 255;
+            int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)pos) & 255;
             pos = pos + 1;  // 消费块头字节
             if (ib == 255) { closed = true; break; }  // break
             int major = ib >> 5;
@@ -483,7 +510,7 @@ public class CborReader {
                 acc = grown;
             }
             if (clen > 0) {
-                Buffer.BlockCopy(buf, pos, acc, n, clen);
+                NativeMemory.Copy((nint)acc + (nint)n, bufPtr + (nint)pos, clen);
                 pos = pos + clen;
                 n = n + clen;
             }
@@ -494,17 +521,18 @@ public class CborReader {
         }
         if (n == acc.Length) { return acc; }
         byte[] out2 = new byte[n];
-        if (n > 0) { Buffer.BlockCopy(acc, 0, out2, 0, n); }
+        if (n > 0) { NativeMemory.Copy((nint)out2, (nint)acc, n); }
         return out2;
     }
 
     // 窥探 break（0xFF）；非 break 原样返回假（由 ReadValue 继续读）。
+    [AlwaysInline]
     public bool AtBreak() {
         if (pos >= len) {
             throw new CborException("unterminated indefinite at byte "
                 + Convert.ToString(pos));
         }
-        if ((buf[pos] & 255) == 255) { pos = pos + 1; return true; }
+        if ((NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)pos) & 255) == 255) { pos = pos + 1; return true; }
         return false;
     }
 
@@ -683,6 +711,7 @@ public class CborReader {
 
     // 32 位 IEEE-754 位型 → double：编译器内建 bitcast
     // （NativeMemory.AsF32，零开销、逐位精确——次正规/±∞/NaN/-0.0 原位还原）。
+    [AlwaysInline]
     public static double BitsSingle(int bits) {
         return (double)NativeMemory.AsF32(bits);
     }
@@ -690,6 +719,7 @@ public class CborReader {
     // 64 位 IEEE-754 位型 → double：编译器内建 bitcast
     // （NativeMemory.AsF64，零开销、逐位精确——次正规/±∞/NaN/-0.0
     // 原位还原）。取代旧逐位累加。
+    [AlwaysInline]
     public static double BitsDouble(long bits) {
         return NativeMemory.AsF64(bits);
     }

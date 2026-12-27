@@ -62,18 +62,30 @@ public class MsgPack {
         if (budget < 0) {
             throw new MsgPackException("expanded node budget exceeded while packing");
         }
-        if (v == null || v.IsNull()) { w.WriteNil(); return; }
-        if (v.IsBool()) { w.WriteBool(v.AsBool(false)); return; }
-        if (v.IsNumber()) {
-            if (v.IsInt()) {
+        if (v == null) { w.WriteNil(); return; }
+        int k = v.kind;
+        if (k == 0) { w.WriteNil(); return; }
+        if (k == 1) { w.WriteBool(v.boolVal); return; }
+        if (k == 2) {
+            if (v.numRaw == null || v.numRaw.Length == 0) {
+                if (v.numIsInt) {
+                    w.WriteInt(v.numI);
+                } else {
+                    w.WriteDouble(v.numD);
+                }
+            } else if (v.IsInt()) {
                 w.WriteInt(v.AsLong(0));
             } else {
                 w.WriteDouble(v.AsDouble(0));
             }
             return;
         }
-        if (v.IsString()) { w.WriteString(v.AsString("")); return; }
-        if (v.IsArray()) {
+        if (k == 3) {
+            string sv = v.strVal;
+            w.WriteString(sv != null ? sv : "");
+            return;
+        }
+        if (k == 4) {
             if (v.numArr != null) {
                 double[] na = v.numArr;
                 int n = na.Length;
@@ -95,17 +107,14 @@ public class MsgPack {
             }
             return;
         }
-        if (v.IsObject()) {
+        if (k == 5) {
             List<string> ks = v.keys;
             List<JsonValue> vs = v.vals;
-            int n = 0;
-            if (ks != null && vs != null) {
-                n = ks.Count < vs.Count ? ks.Count : vs.Count;
-            }
+            int n = (ks != null && vs != null) ? (ks.Count < vs.Count ? ks.Count : vs.Count) : 0;
             w.WriteMapHeader(n);
             for (int i = 0; i < n; i = i + 1) {
-                string key = ks[i] != null ? ks[i] : "";
-                w.WriteString(key);
+                string key = ks[i];
+                w.WriteString(key != null ? key : "");
                 EncodeValue(w, vs[i], depth + 1, ref budget);
             }
             return;

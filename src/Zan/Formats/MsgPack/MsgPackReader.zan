@@ -1,4 +1,6 @@
 using System;
+using System.Interop;
+using System.Numerics;
 using Zan.Json;
 
 namespace Zan.Formats.MsgPack;
@@ -21,7 +23,7 @@ public class MsgPackReader {
         bufPtr = (nint)data;
         pos = 0;
         len = data.Length;
-        keyCache = new string[64];
+        keyCache = null;
     }
 
     // 包装切片 [offset, offset+count)。
@@ -33,71 +35,87 @@ public class MsgPackReader {
         bufPtr = (nint)data;
         pos = offset;
         len = offset + count;
-        keyCache = new string[64];
+        keyCache = null;
     }
 
+    [NoInline]
+    private void ThrowTruncated() {
+        throw new MsgPackException("truncated at byte " + Convert.ToString(pos));
+    }
+
+    [NoInline]
+    private void ThrowTruncatedNeed(int n) {
+        throw new MsgPackException("truncated at byte "
+            + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
+    }
+
+    [NoInline]
+    private void ThrowNestingTooDeep() {
+        throw new MsgPackException("nesting too deep at byte " + Convert.ToString(pos));
+    }
+
+    [AlwaysInline]
     public int U8() {
-        if (pos >= len) {
-            throw new MsgPackException("truncated at byte "
-                + Convert.ToString(pos));
-        }
-        int b = buf[pos] & 255;
-        pos = pos + 1;
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int b = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
         return b;
     }
 
+    [AlwaysInline]
     public int U16BE() {
-        if (2 > len - pos) {
-            throw new MsgPackException("truncated at byte " + Convert.ToString(pos));
-        }
-        int v = ((buf[pos] & 255) << 8) | (buf[pos + 1] & 255);
-        pos = pos + 2;
+        int p = pos;
+        if (2 > len - p) { ThrowTruncated(); }
+        int v = (int)BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<ushort>(bufPtr + (nint)p));
+        pos = p + 2;
         return v;
     }
 
+    [AlwaysInline]
     public long U32BE() {
-        if (4 > len - pos) {
-            throw new MsgPackException("truncated at byte " + Convert.ToString(pos));
-        }
-        long v = ((long)(buf[pos] & 255) << 24)
-            | ((long)(buf[pos + 1] & 255) << 16)
-            | ((long)(buf[pos + 2] & 255) << 8)
-            | (long)(buf[pos + 3] & 255);
-        pos = pos + 4;
+        int p = pos;
+        if (4 > len - p) { ThrowTruncated(); }
+        long v = (long)BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>(bufPtr + (nint)p));
+        pos = p + 4;
         return v;
     }
 
+    [AlwaysInline]
     public long U64BE() {
-        if (8 > len - pos) {
-            throw new MsgPackException("truncated at byte " + Convert.ToString(pos));
-        }
-        long v = ((long)(buf[pos] & 255) << 56)
-            | ((long)(buf[pos + 1] & 255) << 48)
-            | ((long)(buf[pos + 2] & 255) << 40)
-            | ((long)(buf[pos + 3] & 255) << 32)
-            | ((long)(buf[pos + 4] & 255) << 24)
-            | ((long)(buf[pos + 5] & 255) << 16)
-            | ((long)(buf[pos + 6] & 255) << 8)
-            | (long)(buf[pos + 7] & 255);
-        pos = pos + 8;
+        int p = pos;
+        if (8 > len - p) { ThrowTruncated(); }
+        long v = BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<long>(bufPtr + (nint)p));
+        pos = p + 8;
         return v;
     }
 
-    // 零临时 byte[]，直接从 buf 切片解码 UTF-8 字符串（纯 ASCII 跳过 UTF-8 校验直拷）。
+    // 零临时 byte[]，直接从 buf 切片解码 UTF-8 字符串（8 字节 SWAR 检测纯 ASCII 跳过 UTF-8 校验直拷）。
     string TakeString(int n) {
-        if (n < 0 || n > len - pos) {
-            throw new MsgPackException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
-        if (n == 0) { return ""; }
         int st = pos;
-        Span<byte> s = new Span<byte>(bufPtr + (nint)st, n);
-        int orBits = 0;
-        for (int i = 0; i < n; i = i + 1) {
-            orBits = orBits | (s[i] & 255);
+        if ((uint)n > (uint)(len - st)) { ThrowTruncatedNeed(n); }
+        if (n == 0) { return ""; }
+        nint ptr = bufPtr + (nint)st;
+        int i = 0;
+        bool isAscii = true;
+        while (i + 8 <= n) {
+            if ((NativeMemory.ReadUnaligned<ulong>(ptr + (nint)i) & 0x8080808080808080UL) != 0UL) {
+                isAscii = false;
+                break;
+            }
+            i = i + 8;
+        }
+        if (isAscii) {
+            while (i < n) {
+                if ((NativeMemory.ReadUnaligned<byte>(ptr + (nint)i) & 128) != 0) {
+                    isAscii = false;
+                    break;
+                }
+                i = i + 1;
+            }
         }
         pos = st + n;
-        if ((orBits & 128) == 0) {
+        if (isAscii) {
             return buf.ToStr(st, n);
         }
         return Encoding.GetString(buf, st, n);
@@ -105,54 +123,68 @@ public class MsgPackReader {
 
     // 64 槽直接映射 ASCII 键驻留缓存：命中时零堆分配返回已有 map 键。
     string InternMapKey(int n) {
-        if (n < 0 || n > len - pos) {
-            throw new MsgPackException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
+        int st = pos;
+        if ((uint)n > (uint)(len - st)) { ThrowTruncatedNeed(n); }
         if (n == 0) { return ""; }
         if (n <= 32) {
-            int st = pos;
-            Span<byte> s = new Span<byte>(bufPtr + (nint)st, n);
+            nint ptr = bufPtr + (nint)st;
             int h = -2128831035;
             int orBits = 0;
             unchecked {
                 for (int i = 0; i < n; i = i + 1) {
-                    int c = s[i] & 255;
+                    int c = NativeMemory.ReadUnaligned<byte>(ptr + (nint)i) & 255;
                     orBits = orBits | c;
                     h = (h ^ c) * 16777619;
                 }
             }
             if ((orBits & 128) == 0) {
                 pos = st + n;
+                string[] kc = keyCache;
+                if (kc == null) {
+                    kc = new string[64];
+                    keyCache = kc;
+                }
                 int slot = h & 63;
-                string cached = keyCache[slot];
+                string cached = kc[slot];
                 if (cached != null && cached.Length == n) {
+                    nint cptr = (nint)cached;
                     bool eq = true;
-                    for (int i = 0; i < n; i = i + 1) {
-                        if ((s[i] & 255) != (cached[i] & 255)) { eq = false; break; }
+                    int j = 0;
+                    while (j + 8 <= n) {
+                        if (NativeMemory.ReadUnaligned<ulong>(ptr + (nint)j) != NativeMemory.ReadUnaligned<ulong>(cptr + (nint)j)) {
+                            eq = false;
+                            break;
+                        }
+                        j = j + 8;
+                    }
+                    if (eq) {
+                        while (j < n) {
+                            if (NativeMemory.ReadUnaligned<byte>(ptr + (nint)j) != NativeMemory.ReadUnaligned<byte>(cptr + (nint)j)) {
+                                eq = false;
+                                break;
+                            }
+                            j = j + 1;
+                        }
                     }
                     if (eq) { return cached; }
                 }
                 string fresh = buf.ToStr(st, n);
-                keyCache[slot] = fresh;
+                kc[slot] = fresh;
                 return fresh;
             }
         }
-        string s2 = Encoding.GetString(buf, pos, n);
-        pos = pos + n;
+        string s2 = Encoding.GetString(buf, st, n);
+        pos = st + n;
         return s2;
     }
 
     // 零 JsonValue 包装直读 map 键字符串（高频短 ASCII 键走 64 槽驻留缓存）。
     string ReadMapKey(int depth) {
-        if (depth > 512) {
-            throw new MsgPackException("nesting too deep at byte " + Convert.ToString(pos));
-        }
-        if (pos >= len) {
-            throw new MsgPackException("truncated at byte " + Convert.ToString(pos));
-        }
-        int b = buf[pos] & 255;
-        pos = pos + 1;
+        if (depth > 512) { ThrowNestingTooDeep(); }
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int b = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
         if (b >= 160 && b <= 191) { return InternMapKey(b & 31); }
         if (b == 217) { return InternMapKey(U8()); }
         if (b == 218) { return InternMapKey(U16BE()); }
@@ -175,17 +207,17 @@ public class MsgPackReader {
 
     // 取 n 字节（越界抛）。n 用减法比较防 int 溢出绕过。
     byte[] Take(int n) {
-        if (n < 0 || n > len - pos) {
-            throw new MsgPackException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
+        if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); }
         byte[] out2 = new byte[n];
-        Buffer.BlockCopy(buf, pos, out2, 0, n);
+        if (n > 0) {
+            NativeMemory.Copy((nint)out2, bufPtr + (nint)pos, n);
+        }
         pos = pos + n;
         return out2;
     }
 
     // 有符号 8 位（语言无 sbyte，手动符号扩展）。
+    [AlwaysInline]
     int S8() {
         int v = U8();
         if (v >= 128) { v = v - 256; }
@@ -193,6 +225,7 @@ public class MsgPackReader {
     }
 
     // 有符号 16 位。
+    [AlwaysInline]
     int S16() {
         int v = U16BE();
         if (v >= 32768) { v = v - 65536; }
@@ -202,29 +235,19 @@ public class MsgPackReader {
     // 读一个完整值。depth 是递归深度（容器嵌套），上限
     // 512——恶意构造的深嵌套会栈溢出，两侧一起限。
     public JsonValue ReadValue(int depth) {
-        if (depth > 512) {
-            throw new MsgPackException("nesting too deep at byte "
-                + Convert.ToString(pos));
-        }
-        if (pos >= len) {
-            throw new MsgPackException("truncated at byte " + Convert.ToString(pos));
-        }
-        int b = buf[pos] & 255;
-        pos = pos + 1;
+        if (depth > 512) { ThrowNestingTooDeep(); }
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int b = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
         if (b < 128) { return JsonValue.NewInt(b); }  // 正 fixint
         if (b >= 224) { return JsonValue.NewInt(b - 256); }  // 负 fixint
         if (b >= 192) {
             switch (b) {
                 case 205:  // uint16
-                    if (2 > len - pos) { throw new MsgPackException("truncated at byte " + Convert.ToString(pos)); }
-                    int u16 = ((buf[pos] & 255) << 8) | (buf[pos + 1] & 255);
-                    pos = pos + 2;
-                    return JsonValue.NewInt(u16);
+                    return JsonValue.NewInt(U16BE());
                 case 204:  // uint8
-                    if (pos >= len) { throw new MsgPackException("truncated at byte " + Convert.ToString(pos)); }
-                    int u8 = buf[pos] & 255;
-                    pos = pos + 1;
-                    return JsonValue.NewInt(u8);
+                    return JsonValue.NewInt(U8());
                 case 206:  // uint32
                     return JsonValue.NewInt(U32BE());
                 case 203:  // float64
@@ -327,33 +350,40 @@ public class MsgPackReader {
             }
             JsonValue arr = JsonValue.NewArray();
             if (n > 0) {
-                if (depth + 1 > 512) {
-                    throw new MsgPackException("nesting too deep at byte " + Convert.ToString(pos));
-                }
+                if (depth + 1 > 512) { ThrowNestingTooDeep(); }
                 List<JsonValue> items = arr.items;
                 items.Reserve(n);
+                nint bp = bufPtr;
+                int l = len;
                 for (int i = 0; i < n; i = i + 1) {
-                    if (pos < len) {
-                        int eb = buf[pos] & 255;
+                    int ep = pos;
+                    if (ep < l) {
+                        int eb = NativeMemory.ReadUnaligned<byte>(bp + (nint)ep) & 255;
                         if (eb < 128) {
-                            pos = pos + 1;
+                            pos = ep + 1;
                             items.Add(JsonValue.NewInt(eb));
                             continue;
                         }
-                        if (eb == 205 && pos + 2 < len) {
-                            int u16 = ((buf[pos + 1] & 255) << 8) | (buf[pos + 2] & 255);
-                            pos = pos + 3;
+                        if (eb == 205 && ep + 2 < l) {
+                            int u16 = (int)BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<ushort>(bp + (nint)(ep + 1)));
+                            pos = ep + 3;
                             items.Add(JsonValue.NewInt(u16));
                             continue;
                         }
-                        if (eb == 204 && pos + 1 < len) {
-                            int u8 = buf[pos + 1] & 255;
-                            pos = pos + 2;
+                        if (eb == 204 && ep + 1 < l) {
+                            int u8 = NativeMemory.ReadUnaligned<byte>(bp + (nint)(ep + 1)) & 255;
+                            pos = ep + 2;
                             items.Add(JsonValue.NewInt(u8));
                             continue;
                         }
+                        if (eb == 206 && ep + 4 < l) {
+                            long u32 = (long)BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>(bp + (nint)(ep + 1)));
+                            pos = ep + 5;
+                            items.Add(JsonValue.NewInt(u32));
+                            continue;
+                        }
                         if (eb >= 224) {
-                            pos = pos + 1;
+                            pos = ep + 1;
                             items.Add(JsonValue.NewInt(eb - 256));
                             continue;
                         }
@@ -370,9 +400,7 @@ public class MsgPackReader {
         }
         JsonValue obj = JsonValue.NewObject();
         if (mn > 0) {
-            if (depth + 1 > 512) {
-                throw new MsgPackException("nesting too deep at byte " + Convert.ToString(pos));
-            }
+            if (depth + 1 > 512) { ThrowNestingTooDeep(); }
             obj.keys.Reserve(mn);
             obj.vals.Reserve(mn);
             for (int i = 0; i < mn; i = i + 1) {
@@ -386,42 +414,44 @@ public class MsgPackReader {
 
     // 新建 map 去重写入（小对象线性探测、大对象按需建 keyIndex，避免重复键）。
     private static void SetObjField(JsonValue obj, string key, JsonValue val) {
+        List<string> ks = obj.keys;
+        List<JsonValue> vs = obj.vals;
         if (obj.keyIndex != null) {
             int existing = 0;
             if (obj.keyIndex.TryGetValue(key, out existing)) {
-                obj.vals[existing] = val;
+                vs[existing] = val;
                 return;
             }
-            int ni = obj.keys.Count;
-            obj.keys.Add(key);
-            obj.vals.Add(val);
+            int ni = ks.Count;
+            ks.Add(key);
+            vs.Add(val);
             obj.keyIndex[key] = ni;
             return;
         }
-        int cnt = obj.keys.Count;
+        int cnt = ks.Count;
         if (cnt < 8) {
             for (int i = 0; i < cnt; i = i + 1) {
-                if (obj.keys[i] == key) {
-                    obj.vals[i] = val;
+                if (ks[i] == key) {
+                    vs[i] = val;
                     return;
                 }
             }
-            obj.keys.Add(key);
-            obj.vals.Add(val);
+            ks.Add(key);
+            vs.Add(val);
             return;
         }
         Dict<string, int> idx = new Dict<string, int>();
         for (int i = 0; i < cnt; i = i + 1) {
-            idx[obj.keys[i]] = i;
+            idx[ks[i]] = i;
         }
         obj.keyIndex = idx;
         int ex2 = 0;
         if (idx.TryGetValue(key, out ex2)) {
-            obj.vals[ex2] = val;
+            vs[ex2] = val;
             return;
         }
-        obj.keys.Add(key);
-        obj.vals.Add(val);
+        ks.Add(key);
+        vs.Add(val);
         idx[key] = cnt;
     }
 
@@ -435,10 +465,8 @@ public class MsgPackReader {
         JsonValue arr = JsonValue.NewArray();
         List<JsonValue> items = arr.items;
         if (n > 0 && n <= 4096) { items.Reserve(n); }
-        int i = 0;
-        while (i < n) {
+        for (int i = 0; i < n; i = i + 1) {
             items.Add(ReadValue(depth + 1));
-            i = i + 1;
         }
         return arr;
     }
@@ -452,22 +480,17 @@ public class MsgPackReader {
         }
         JsonValue obj = JsonValue.NewObject();
         if (n > 0 && n <= 4096) { obj.keys.Reserve(n); obj.vals.Reserve(n); }
-        int i = 0;
-        while (i < n) {
+        for (int i = 0; i < n; i = i + 1) {
             string key = ReadMapKey(depth + 1);
             JsonValue mv = ReadValue(depth + 1);
             MsgPackReader.SetObjField(obj, key, mv);
-            i = i + 1;
         }
         return obj;
     }
 
     // extension 零拷贝切片直读：消除 timestamp ext 每次 4/8/12 字节临时数组分配。
     JsonValue ExtValueSlice(int type, int n) {
-        if (n < 0 || n > len - pos) {
-            throw new MsgPackException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
+        if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); }
         int at = pos;
         pos = pos + n;
         if (type != -1) {
@@ -532,20 +555,14 @@ public class MsgPackReader {
             + Convert.ToString(body.Length));
     }
 
+    [AlwaysInline]
     long U32Of(byte[] b, int at) {
-        return ((long)(b[at] & 255) << 24) | ((long)(b[at + 1] & 255) << 16)
-            | ((long)(b[at + 2] & 255) << 8) | (long)(b[at + 3] & 255);
+        return (long)BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<uint>((nint)b + (nint)at));
     }
 
+    [AlwaysInline]
     long U64Of(byte[] b, int at) {
-        return ((long)(b[at] & 255) << 56)
-            | ((long)(b[at + 1] & 255) << 48)
-            | ((long)(b[at + 2] & 255) << 40)
-            | ((long)(b[at + 3] & 255) << 32)
-            | ((long)(b[at + 4] & 255) << 24)
-            | ((long)(b[at + 5] & 255) << 16)
-            | ((long)(b[at + 6] & 255) << 8)
-            | (long)(b[at + 7] & 255);
+        return BitOperations.ReverseEndianness(NativeMemory.ReadUnaligned<long>((nint)b + (nint)at));
     }
 
     // Unix 秒 → ISO 8601 UTC（"YYYY-MM-DDTHH:MM:SSZ"）。
@@ -644,11 +661,13 @@ public class MsgPackReader {
     // 由 IEEE-754 位型还原 double：编译器内建 bitcast
     // （NativeMemory.AsF64，零开销、逐位精确——次正规/±∞/NaN/-0.0
     // 原位还原）。取代旧逐位累加。float32 家族走 BitsSingle。
+    [AlwaysInline]
     private static double BitsDouble(long bits) {
         return NativeMemory.AsF64(bits);
     }
 
     // 由 32 位 IEEE-754 位型还原 double（编译器内建 bitcast，单指令精确还原）。
+    [AlwaysInline]
     private static double BitsSingle(int bits) {
         return (double)NativeMemory.AsF32(bits);
     }

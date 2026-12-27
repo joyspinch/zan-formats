@@ -1,4 +1,5 @@
 using System;
+using System.Interop;
 using System.Text;
 
 namespace Zan.Formats.Bson;
@@ -27,9 +28,11 @@ public class BsonWriter {
     }
 
     // 已编码字节数。
+    [AlwaysInline]
     public int Length() { return len; }
 
-    public void EnsureRoom(int extra) {
+    [NoInline]
+    private void GrowSlow(int extra) {
         if (extra < 0) {
             throw new BsonException("invalid write size: " + Convert.ToString(extra));
         }
@@ -38,79 +41,84 @@ public class BsonWriter {
             throw new BsonException("encoded size "
                 + Convert.ToString(need) + " exceeds 512MB write limit");
         }
-        if (need <= buf.Length) { return; }
+        if (need <= (long)buf.Length) { return; }
         long c = (long)buf.Length * 2;
         if (c < 16) { c = 16; }
         while (c < need) { c = c * 2; }
+        if (c > BsonWriter.MaxTotalBytes) { c = BsonWriter.MaxTotalBytes; }
         byte[] grown = new byte[(int)c];
-        Buffer.BlockCopy(buf, 0, grown, 0, len);
+        if (len > 0) {
+            NativeMemory.Copy((nint)grown, (nint)buf, len);
+        }
         buf = grown;
     }
 
+    [AlwaysInline]
+    public void EnsureRoom(int extra) {
+        if ((uint)extra > (uint)(buf.Length - len)) {
+            GrowSlow(extra);
+        }
+    }
+
     // 追加 1 字节。
+    [AlwaysInline]
     public void RawU8(int b) {
         EnsureRoom(1);
-        buf[len] = (byte)b;
+        NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)len, (byte)b);
         len = len + 1;
     }
 
+    [AlwaysInline]
     public void RawU32LE(long v) {
         EnsureRoom(4);
-        buf[len] = (byte)v;
-        buf[len + 1] = (byte)(v >> 8);
-        buf[len + 2] = (byte)(v >> 16);
-        buf[len + 3] = (byte)(v >> 24);
+        NativeMemory.WriteUnaligned<uint>((nint)buf + (nint)len, unchecked((uint)v));
         len = len + 4;
     }
 
+    [AlwaysInline]
     public void RawU64LE(long v) {
         EnsureRoom(8);
-        int p = len;
-        buf[p] = (byte)v;
-        buf[p + 1] = (byte)(v >> 8);
-        buf[p + 2] = (byte)(v >> 16);
-        buf[p + 3] = (byte)(v >> 24);
-        buf[p + 4] = (byte)(v >> 32);
-        buf[p + 5] = (byte)(v >> 40);
-        buf[p + 6] = (byte)(v >> 48);
-        buf[p + 7] = (byte)(v >> 56);
-        len = p + 8;
+        NativeMemory.WriteUnaligned<long>((nint)buf + (nint)len, v);
+        len = len + 8;
     }
 
     // 追加一段已编码字节（嵌套文档/数组整体拼接用）。
     public void RawBytes(byte[] b) {
-        EnsureRoom(b.Length);
-        Buffer.BlockCopy(b, 0, buf, len, b.Length);
-        len = len + b.Length;
+        int n = b.Length;
+        EnsureRoom(n);
+        if (n > 0) {
+            NativeMemory.Copy((nint)buf + (nint)len, (nint)b, n);
+            len = len + n;
+        }
     }
 
     // 元素类型字节（0x01 double … 0x12 int64）。
     // 供门面在拼接嵌套值前写类型用。
+    [AlwaysInline]
     public void RawType(int t) { RawU8(t); }
 
     // 预留 4 字节文档长度头，返回文档起点偏移（配合 EndDocument 原地回填，消除嵌套子缓冲分配与拷贝）。
+    [AlwaysInline]
     public int BeginDocument() {
         int start = len;
         EnsureRoom(4);
-        len = len + 4;
+        len = start + 4;
         return start;
     }
 
     // 写入文档终止 NUL 并在 start 处原地回填 4 字节小端总长度。
+    [AlwaysInline]
     public void EndDocument(int start) {
         RawU8(0);
         int total = len - start;
-        buf[start] = (byte)total;
-        buf[start + 1] = (byte)(total >> 8);
-        buf[start + 2] = (byte)(total >> 16);
-        buf[start + 3] = (byte)(total >> 24);
+        NativeMemory.WriteUnaligned<int>((nint)buf + (nint)start, total);
     }
 
     // 拷贝当前已写入字节 [0, len) 成精确长度数组。
     public byte[] ToBytes() {
         byte[] out2 = new byte[len];
         if (len > 0) {
-            Buffer.BlockCopy(buf, 0, out2, 0, len);
+            NativeMemory.Copy((nint)out2, (nint)buf, len);
         }
         return out2;
     }
@@ -127,13 +135,79 @@ public class BsonWriter {
                 throw new BsonException("key contains NUL: " + s);
             }
             EnsureRoom(n + 1);
-            Buffer.CopyString(s, 0, buf, len, n);
-            len = len + n;
-            buf[len] = 0;
-            len = len + 1;
+            nint dst = (nint)buf + (nint)len;
+            NativeMemory.Copy(dst, (nint)s, n);
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)n, 0);
+            len = len + n + 1;
         } else {
             RawU8(0);
         }
+    }
+
+    // 数组元素头：类型字节 + 十进制下标 cstring + 终止 NUL，零 string 分配且免 NUL 扫描。
+    [AlwaysInline]
+    public void WriteArrayElementHeader(int t, int idx) {
+        if (idx < 10) {
+            EnsureRoom(3);
+            nint dst = (nint)buf + (nint)len;
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)t);
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)1, (byte)(48 + idx));
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)2, 0);
+            len = len + 3;
+            return;
+        }
+        if (idx < 100) {
+            EnsureRoom(4);
+            nint dst = (nint)buf + (nint)len;
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)t);
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)1, (byte)(48 + idx / 10));
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)2, (byte)(48 + idx % 10));
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)3, 0);
+            len = len + 4;
+            return;
+        }
+        if (idx < 1000) {
+            EnsureRoom(5);
+            nint dst = (nint)buf + (nint)len;
+            NativeMemory.WriteUnaligned<byte>(dst, (byte)t);
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)1, (byte)(48 + idx / 100));
+            int rem = idx % 100;
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)2, (byte)(48 + rem / 10));
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)3, (byte)(48 + rem % 10));
+            NativeMemory.WriteUnaligned<byte>(dst + (nint)4, 0);
+            len = len + 5;
+            return;
+        }
+        WriteArrayElementHeaderSlow(t, idx);
+    }
+
+    [NoInline]
+    private void WriteArrayElementHeaderSlow(int t, int idx) {
+        EnsureRoom(13);
+        nint basePtr = (nint)buf;
+        NativeMemory.WriteUnaligned<byte>(basePtr + (nint)len, (byte)t);
+        int digits = 0;
+        int v = idx;
+        int start = len + 1;
+        int p = start;
+        while (v > 0) {
+            int q = v / 10;
+            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)p, (byte)(48 + (v - q * 10)));
+            p = p + 1;
+            v = q;
+            digits = digits + 1;
+        }
+        int lo = start;
+        int hi = start + digits - 1;
+        while (lo < hi) {
+            byte tmp = NativeMemory.ReadUnaligned<byte>(basePtr + (nint)lo);
+            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)lo, NativeMemory.ReadUnaligned<byte>(basePtr + (nint)hi));
+            NativeMemory.WriteUnaligned<byte>(basePtr + (nint)hi, tmp);
+            lo = lo + 1;
+            hi = hi - 1;
+        }
+        NativeMemory.WriteUnaligned<byte>(basePtr + (nint)(start + digits), 0);
+        len = start + digits + 1;
     }
 
     // string 值：int32 字节数（含终止 NUL）+ UTF-8 字节 +
@@ -146,27 +220,32 @@ public class BsonWriter {
         }
         int slen = n + 1;
         EnsureRoom(n + 5);
-        int p = len;
-        buf[p] = (byte)slen;
-        buf[p + 1] = (byte)(slen >> 8);
-        buf[p + 2] = (byte)(slen >> 16);
-        buf[p + 3] = (byte)(slen >> 24);
+        nint dst = (nint)buf + (nint)len;
+        NativeMemory.WriteUnaligned<int>(dst, slen);
         if (n > 0) {
-            Buffer.CopyString(s, 0, buf, p + 4, n);
+            NativeMemory.Copy(dst + (nint)4, (nint)s, n);
         }
-        buf[p + 4 + n] = 0;
-        len = p + 5 + n;
+        NativeMemory.WriteUnaligned<byte>(dst + (nint)(4 + n), 0);
+        len = len + 5 + n;
     }
 
+    [AlwaysInline]
     public void WriteDouble(double d) {
         RawU64LE(NativeMemory.AsI64(d));
     }
 
     // bool：规范要求 0x00/0x01 单字节。
+    [AlwaysInline]
     public void WriteBool(bool b) { RawU8(b ? 1 : 0); }
 
-    public void WriteInt32(int v) { RawU32LE(v & 4294967295); }
+    [AlwaysInline]
+    public void WriteInt32(int v) {
+        EnsureRoom(4);
+        NativeMemory.WriteUnaligned<int>((nint)buf + (nint)len, v);
+        len = len + 4;
+    }
 
+    [AlwaysInline]
     public void WriteInt64(long v) { RawU64LE(v); }
 
     // 收尾成一个完整文档：前置 int32 总长（含自身与终止
@@ -177,12 +256,12 @@ public class BsonWriter {
         }
         int total = len + 5;
         byte[] out2 = new byte[total];
-        out2[0] = (byte)total;
-        out2[1] = (byte)(total >> 8);
-        out2[2] = (byte)(total >> 16);
-        out2[3] = (byte)(total >> 24);
-        Buffer.BlockCopy(buf, 0, out2, 4, len);
-        out2[total - 1] = 0;
+        nint dst = (nint)out2;
+        NativeMemory.WriteUnaligned<int>(dst, total);
+        if (len > 0) {
+            NativeMemory.Copy(dst + (nint)4, (nint)buf, len);
+        }
+        NativeMemory.WriteUnaligned<byte>(dst + (nint)(total - 1), 0);
         return out2;
     }
 }

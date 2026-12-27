@@ -15,32 +15,10 @@ public class Bson {
     // 递归深度上限（编码/解码两侧一起限）。
     public static int MaxDepth = 512;
 
-    // 预生成常用数组下标键 "0".."63"，避免数组编码热点频繁 Convert.ToString 分配。
-    private static object idxLock = new object();
-    private static string[] s_idxKeys;
-
-    private static string ArrayIndexKey(int i) {
-        if (i >= 0 && i < 64) {
-            string[] cached = Bson.s_idxKeys;
-            if (cached != null) { return cached[i]; }
-            lock (Bson.idxLock) {
-                if (Bson.s_idxKeys == null) {
-                    string[] tbl = new string[64];
-                    for (int k = 0; k < 64; k = k + 1) {
-                        tbl[k] = Convert.ToString(k);
-                    }
-                    Bson.s_idxKeys = tbl;
-                }
-                return Bson.s_idxKeys[i];
-            }
-        }
-        return Convert.ToString(i);
-    }
-
     // 把文档编码成 BSON 字节。根必须是对象；键不得含
     // NUL（cstring 语义）。单缓冲原地回填长度头，消除递归子缓冲与重复拷贝。
     public static byte[] Pack(JsonValue v) {
-        if (v == null || !v.IsObject()) {
+        if (v == null || v.kind != 5) {
             throw new BsonException("root must be a document (object)");
         }
         BsonWriter w = new BsonWriter();
@@ -49,10 +27,8 @@ public class Bson {
         List<JsonValue> vs = v.vals;
         int n = ks != null ? ks.Count : 0;
         int budget = JsonValue.MaxExpandedNodes;
-        int i = 0;
-        while (i < n) {
+        for (int i = 0; i < n; i = i + 1) {
             EncodeElementBudget(w, ks[i], vs[i], 0, ref budget);
-            i = i + 1;
         }
         w.EndDocument(start);
         return w.ToBytes();
@@ -106,12 +82,25 @@ public class Bson {
         if (budget < 0) {
             throw new BsonException("expanded node budget exceeded while packing");
         }
-        if (v == null || v.IsNull()) { w.RawType(10); w.CStr(key); return; }
-        if (v.IsBool()) { w.RawType(8); w.CStr(key); w.WriteBool(v.AsBool(false)); return; }
-        if (v.IsNumber()) {
-            if (v.IsInt()) {
+        if (v == null) { w.RawType(10); w.CStr(key); return; }
+        int k = v.kind;
+        if (k == 0) { w.RawType(10); w.CStr(key); return; }
+        if (k == 1) { w.RawType(8); w.CStr(key); w.WriteBool(v.boolVal); return; }
+        if (k == 2) {
+            if (v.numRaw == null || v.numRaw.Length == 0) {
+                if (v.numIsInt) {
+                    long n = v.numI;
+                    if (n >= -2147483648L && n <= 2147483647L) {
+                        w.RawType(16); w.CStr(key); w.WriteInt32((int)n);
+                    } else {
+                        w.RawType(18); w.CStr(key); w.WriteInt64(n);
+                    }
+                } else {
+                    w.RawType(1); w.CStr(key); w.WriteDouble(v.numD);
+                }
+            } else if (v.IsInt()) {
                 long n = v.AsLong(0);
-                if (n >= -2147483648 && n <= 2147483647) {
+                if (n >= -2147483648L && n <= 2147483647L) {
                     w.RawType(16); w.CStr(key); w.WriteInt32((int)n);
                 } else {
                     w.RawType(18); w.CStr(key); w.WriteInt64(n);
@@ -121,8 +110,12 @@ public class Bson {
             }
             return;
         }
-        if (v.IsString()) { w.RawType(2); w.CStr(key); w.WriteString(v.AsString("")); return; }
-        if (v.IsArray()) {
+        if (k == 3) {
+            string sv = v.strVal;
+            w.RawType(2); w.CStr(key); w.WriteString(sv != null ? sv : "");
+            return;
+        }
+        if (k == 4) {
             w.RawType(4); w.CStr(key);
             int start = w.BeginDocument();
             if (v.numArr != null) {
@@ -131,20 +124,99 @@ public class Bson {
                 budget = budget - n;
                 if (budget < 0) { throw new BsonException("expanded node budget exceeded while packing"); }
                 for (int i = 0; i < n; i = i + 1) {
-                    w.RawType(1); w.CStr(Bson.ArrayIndexKey(i)); w.WriteDouble(na[i]);
+                    w.WriteArrayElementHeader(1, i);
+                    w.WriteDouble(na[i]);
                 }
             } else if (v.items != null) {
                 List<JsonValue> items = v.items;
                 int n = items.Count;
                 for (int i = 0; i < n; i = i + 1) {
-                    EncodeElementBudget(w, Bson.ArrayIndexKey(i), items[i], depth + 1, ref budget);
+                    EncodeArrayElementBudget(w, i, items[i], depth + 1, ref budget);
                 }
             }
             w.EndDocument(start);
             return;
         }
-        if (v.IsObject()) {
+        if (k == 5) {
             w.RawType(3); w.CStr(key);
+            int start = w.BeginDocument();
+            List<string> ks = v.keys;
+            List<JsonValue> vs = v.vals;
+            int n = ks != null ? ks.Count : 0;
+            for (int i = 0; i < n; i = i + 1) {
+                EncodeElementBudget(w, ks[i], vs[i], depth + 1, ref budget);
+            }
+            w.EndDocument(start);
+            return;
+        }
+        throw new BsonException("unsupported value kind while packing");
+    }
+
+    private static void EncodeArrayElementBudget(BsonWriter w, int idx, JsonValue v, int depth, ref int budget) {
+        if (depth > Bson.MaxDepth) {
+            throw new BsonException("nesting too deep while packing");
+        }
+        budget = budget - 1;
+        if (budget < 0) {
+            throw new BsonException("expanded node budget exceeded while packing");
+        }
+        if (v == null) { w.WriteArrayElementHeader(10, idx); return; }
+        int k = v.kind;
+        if (k == 0) { w.WriteArrayElementHeader(10, idx); return; }
+        if (k == 1) { w.WriteArrayElementHeader(8, idx); w.WriteBool(v.boolVal); return; }
+        if (k == 2) {
+            if (v.numRaw == null || v.numRaw.Length == 0) {
+                if (v.numIsInt) {
+                    long n = v.numI;
+                    if (n >= -2147483648L && n <= 2147483647L) {
+                        w.WriteArrayElementHeader(16, idx); w.WriteInt32((int)n);
+                    } else {
+                        w.WriteArrayElementHeader(18, idx); w.WriteInt64(n);
+                    }
+                } else {
+                    w.WriteArrayElementHeader(1, idx); w.WriteDouble(v.numD);
+                }
+            } else if (v.IsInt()) {
+                long n = v.AsLong(0);
+                if (n >= -2147483648L && n <= 2147483647L) {
+                    w.WriteArrayElementHeader(16, idx); w.WriteInt32((int)n);
+                } else {
+                    w.WriteArrayElementHeader(18, idx); w.WriteInt64(n);
+                }
+            } else {
+                w.WriteArrayElementHeader(1, idx); w.WriteDouble(v.AsDouble(0));
+            }
+            return;
+        }
+        if (k == 3) {
+            string sv = v.strVal;
+            w.WriteArrayElementHeader(2, idx); w.WriteString(sv != null ? sv : "");
+            return;
+        }
+        if (k == 4) {
+            w.WriteArrayElementHeader(4, idx);
+            int start = w.BeginDocument();
+            if (v.numArr != null) {
+                double[] na = v.numArr;
+                int n = na.Length;
+                budget = budget - n;
+                if (budget < 0) { throw new BsonException("expanded node budget exceeded while packing"); }
+                for (int i = 0; i < n; i = i + 1) {
+                    w.WriteArrayElementHeader(1, i);
+                    w.WriteDouble(na[i]);
+                }
+            } else if (v.items != null) {
+                List<JsonValue> items = v.items;
+                int n = items.Count;
+                for (int i = 0; i < n; i = i + 1) {
+                    EncodeArrayElementBudget(w, i, items[i], depth + 1, ref budget);
+                }
+            }
+            w.EndDocument(start);
+            return;
+        }
+        if (k == 5) {
+            w.WriteArrayElementHeader(3, idx);
             int start = w.BeginDocument();
             List<string> ks = v.keys;
             List<JsonValue> vs = v.vals;

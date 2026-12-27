@@ -1,4 +1,5 @@
 using System;
+using System.Interop;
 using Zan.Json;
 using System.Text;
 
@@ -12,6 +13,7 @@ namespace Zan.Formats.Bson;
 // 报错。深度限 512。文档长度严格校验：声明长度必须与实际消耗一致。
 public class BsonReader {
     public byte[] buf;
+    nint bufPtr;
     public int pos;
     public int len;
     string[] keyCache;
@@ -20,6 +22,7 @@ public class BsonReader {
     public BsonReader(byte[] data) {
         if (data == null) { throw new BsonException("null input buffer"); }
         buf = data;
+        bufPtr = (nint)data;
         pos = 0;
         len = data.Length;
         keyCache = new string[64];
@@ -31,69 +34,78 @@ public class BsonReader {
             throw new BsonException("invalid slice range");
         }
         buf = data;
+        bufPtr = (nint)data;
         pos = offset;
         len = offset + count;
         keyCache = new string[64];
     }
 
+    [NoInline]
+    private void ThrowTruncated() {
+        throw new BsonException("truncated at byte " + Convert.ToString(pos));
+    }
+
+    [NoInline]
+    private void ThrowTruncatedEnd() {
+        pos = len;
+        throw new BsonException("truncated at byte " + Convert.ToString(pos));
+    }
+
+    [NoInline]
+    private void ThrowTruncatedNeed(int n) {
+        throw new BsonException("truncated at byte "
+            + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
+    }
+
+    [NoInline]
+    private void ThrowNestingTooDeep() {
+        throw new BsonException("nesting too deep at byte " + Convert.ToString(pos));
+    }
+
+    [AlwaysInline]
     public int U8() {
-        if (pos >= len) {
-            throw new BsonException("truncated at byte "
-                + Convert.ToString(pos));
-        }
-        int b = buf[pos] & 255;
-        pos = pos + 1;
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int b = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
         return b;
     }
 
+    [AlwaysInline]
     public long U32LE() {
-        if (len - pos < 4) {
-            pos = len;
-            throw new BsonException("truncated at byte " + Convert.ToString(pos));
-        }
         int p = pos;
-        long v = (long)(buf[p] & 255)
-            | ((long)(buf[p + 1] & 255) << 8)
-            | ((long)(buf[p + 2] & 255) << 16)
-            | ((long)(buf[p + 3] & 255) << 24);
+        if (len - p < 4) { ThrowTruncatedEnd(); }
+        long v = (long)NativeMemory.ReadUnaligned<uint>(bufPtr + (nint)p);
         pos = p + 4;
         return v;
     }
 
+    [AlwaysInline]
     public long U64LE() {
-        if (len - pos < 8) {
-            pos = len;
-            throw new BsonException("truncated at byte " + Convert.ToString(pos));
-        }
         int p = pos;
-        long v = (long)(buf[p] & 255)
-            | ((long)(buf[p + 1] & 255) << 8)
-            | ((long)(buf[p + 2] & 255) << 16)
-            | ((long)(buf[p + 3] & 255) << 24)
-            | ((long)(buf[p + 4] & 255) << 32)
-            | ((long)(buf[p + 5] & 255) << 40)
-            | ((long)(buf[p + 6] & 255) << 48)
-            | ((long)(buf[p + 7] & 255) << 56);
+        if (len - p < 8) { ThrowTruncatedEnd(); }
+        long v = NativeMemory.ReadUnaligned<long>(bufPtr + (nint)p);
         pos = p + 8;
         return v;
     }
 
-    // 有符号 32 位（LE 读入后符号扩展由 long 承载，
-    // 截回 int 域）。
+    // 有符号 32 位（小端非对齐直读）。
+    [AlwaysInline]
     public int S32LE() {
-        long v = U32LE();
-        if (v >= 2147483648) { v = v - 4294967296; }
-        return (int)v;
+        int p = pos;
+        if (len - p < 4) { ThrowTruncatedEnd(); }
+        int v = NativeMemory.ReadUnaligned<int>(bufPtr + (nint)p);
+        pos = p + 4;
+        return v;
     }
 
     // 取 n 字节（越界抛）。n 用减法比较防 int 溢出绕过。
     public byte[] Take(int n) {
-        if (n < 0 || n > len - pos) {
-            throw new BsonException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
+        if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); }
         byte[] out2 = new byte[n];
-        Buffer.BlockCopy(buf, pos, out2, 0, n);
+        if (n > 0) {
+            NativeMemory.Copy((nint)out2, bufPtr + (nint)pos, n);
+        }
         pos = pos + n;
         return out2;
     }
@@ -102,10 +114,7 @@ public class BsonReader {
     // asArray 时按元素顺序还原成 JsonValue 数组（MongoDB 语义：
     // 数组键就是 "0","1",…，键名不参与语义）；否则还原成对象。
     public JsonValue ReadDocument(int depth, bool asArray) {
-        if (depth > 512) {
-            throw new BsonException("nesting too deep at byte "
-                + Convert.ToString(pos));
-        }
+        if (depth > 512) { ThrowNestingTooDeep(); }
         int lenAt = pos;
         int total = S32LE();
         if (total < 5) {
@@ -123,18 +132,15 @@ public class BsonReader {
         }
         int bodyEnd = lenAt + total;
         int limit = bodyEnd < len ? bodyEnd : len;
-        nint bp = (nint)buf;
-        Span<byte> sb = new Span<byte>(bp, len);
+        nint bp = bufPtr;
         if (asArray) {
             JsonValue v = JsonValue.NewArray();
             List<JsonValue> items = v.items;
             while (true) {
                 int typeAt = pos;
-                if (pos >= len) {
-                    throw new BsonException("truncated at byte " + Convert.ToString(pos));
-                }
-                int t = sb[pos] & 255;
-                pos = pos + 1;
+                if (typeAt >= len) { ThrowTruncated(); }
+                int t = NativeMemory.ReadUnaligned<byte>(bp + (nint)typeAt) & 255;
+                pos = typeAt + 1;
                 if (t == 0) {
                     if (pos != bodyEnd) {
                         throw new BsonException("document length mismatch at byte "
@@ -149,35 +155,23 @@ public class BsonReader {
                         + Convert.ToString(typeAt));
                 }
                 // 数组下标键 99.9% 为 1..3 字节数字 + NUL，内联直跳免 NativeMemory.Find 调用。
-                if (pos + 1 < limit && (sb[pos] & 255) != 0 && (sb[pos + 1] & 255) == 0) {
-                    pos = pos + 2;
-                } else if (pos + 2 < limit && (sb[pos] & 255) != 0 && (sb[pos + 1] & 255) != 0 && (sb[pos + 2] & 255) == 0) {
-                    pos = pos + 3;
-                } else if (pos + 3 < limit && (sb[pos] & 255) != 0 && (sb[pos + 1] & 255) != 0 && (sb[pos + 2] & 255) != 0 && (sb[pos + 3] & 255) == 0) {
-                    pos = pos + 4;
+                int kp = pos;
+                if (kp + 1 < limit && NativeMemory.ReadUnaligned<byte>(bp + (nint)kp) != 0 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(kp + 1)) == 0) {
+                    pos = kp + 2;
+                } else if (kp + 2 < limit && NativeMemory.ReadUnaligned<byte>(bp + (nint)kp) != 0 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(kp + 1)) != 0 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(kp + 2)) == 0) {
+                    pos = kp + 3;
+                } else if (kp + 3 < limit && NativeMemory.ReadUnaligned<byte>(bp + (nint)kp) != 0 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(kp + 1)) != 0 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(kp + 2)) != 0 && NativeMemory.ReadUnaligned<byte>(bp + (nint)(kp + 3)) == 0) {
+                    pos = kp + 4;
                 } else {
                     SkipCStr(bp, bodyEnd);
                 }
                 if (t == 16 && bodyEnd - pos >= 4) {
-                    int p = pos;
-                    long iv = (long)(sb[p] & 255)
-                        | ((long)(sb[p + 1] & 255) << 8)
-                        | ((long)(sb[p + 2] & 255) << 16)
-                        | ((long)(sb[p + 3] & 255) << 24);
-                    pos = p + 4;
-                    if (iv >= 2147483648) { iv = iv - 4294967296; }
-                    items.Add(JsonValue.NewInt((int)iv));
+                    int iv = NativeMemory.ReadUnaligned<int>(bp + (nint)pos);
+                    pos = pos + 4;
+                    items.Add(JsonValue.NewInt(iv));
                 } else if (t == 18 && bodyEnd - pos >= 8) {
-                    int p = pos;
-                    long lv = (long)(sb[p] & 255)
-                        | ((long)(sb[p + 1] & 255) << 8)
-                        | ((long)(sb[p + 2] & 255) << 16)
-                        | ((long)(sb[p + 3] & 255) << 24)
-                        | ((long)(sb[p + 4] & 255) << 32)
-                        | ((long)(sb[p + 5] & 255) << 40)
-                        | ((long)(sb[p + 6] & 255) << 48)
-                        | ((long)(sb[p + 7] & 255) << 56);
-                    pos = p + 8;
+                    long lv = NativeMemory.ReadUnaligned<long>(bp + (nint)pos);
+                    pos = pos + 8;
                     items.Add(JsonValue.NewInt(lv));
                 } else {
                     items.Add(ReadElement(t, depth));
@@ -185,15 +179,11 @@ public class BsonReader {
             }
         } else {
             JsonValue v = JsonValue.NewObject();
-            List<string> ks = v.keys;
-            List<JsonValue> vs = v.vals;
             while (true) {
                 int typeAt = pos;
-                if (pos >= len) {
-                    throw new BsonException("truncated at byte " + Convert.ToString(pos));
-                }
-                int t = sb[pos] & 255;
-                pos = pos + 1;
+                if (typeAt >= len) { ThrowTruncated(); }
+                int t = NativeMemory.ReadUnaligned<byte>(bp + (nint)typeAt) & 255;
+                pos = typeAt + 1;
                 if (t == 0) {
                     if (pos != bodyEnd) {
                         throw new BsonException("document length mismatch at byte "
@@ -216,42 +206,44 @@ public class BsonReader {
 
     // 新建文档字段去重写入（小对象线性探测、大对象按需建 keyIndex，避免重复键）。
     private static void SetObjField(JsonValue obj, string key, JsonValue val) {
+        List<string> ks = obj.keys;
+        List<JsonValue> vs = obj.vals;
         if (obj.keyIndex != null) {
             int existing = 0;
             if (obj.keyIndex.TryGetValue(key, out existing)) {
-                obj.vals[existing] = val;
+                vs[existing] = val;
                 return;
             }
-            int ni = obj.keys.Count;
-            obj.keys.Add(key);
-            obj.vals.Add(val);
+            int ni = ks.Count;
+            ks.Add(key);
+            vs.Add(val);
             obj.keyIndex[key] = ni;
             return;
         }
-        int cnt = obj.keys.Count;
+        int cnt = ks.Count;
         if (cnt < 8) {
             for (int i = 0; i < cnt; i = i + 1) {
-                if (obj.keys[i] == key) {
-                    obj.vals[i] = val;
+                if (ks[i] == key) {
+                    vs[i] = val;
                     return;
                 }
             }
-            obj.keys.Add(key);
-            obj.vals.Add(val);
+            ks.Add(key);
+            vs.Add(val);
             return;
         }
         Dict<string, int> idx = new Dict<string, int>();
         for (int i = 0; i < cnt; i = i + 1) {
-            idx[obj.keys[i]] = i;
+            idx[ks[i]] = i;
         }
         obj.keyIndex = idx;
         int ex2 = 0;
         if (idx.TryGetValue(key, out ex2)) {
-            obj.vals[ex2] = val;
+            vs[ex2] = val;
             return;
         }
-        obj.keys.Add(key);
-        obj.vals.Add(val);
+        ks.Add(key);
+        vs.Add(val);
         idx[key] = cnt;
     }
 
@@ -284,19 +276,34 @@ public class BsonReader {
                 pos = hit + 1;
                 if (n == 0) { return ""; }
                 if (n <= 32) {
-                    Span<byte> s = new Span<byte>(bp + (nint)start, n);
+                    nint ptr = bp + (nint)start;
                     int h = -2128831035;
                     unchecked {
                         for (int i = 0; i < n; i = i + 1) {
-                            h = (h ^ (s[i] & 255)) * 16777619;
+                            h = (h ^ (NativeMemory.ReadUnaligned<byte>(ptr + (nint)i) & 255)) * 16777619;
                         }
                     }
                     int slot = h & 63;
                     string cached = keyCache[slot];
                     if (cached != null && cached.Length == n) {
+                        nint cptr = (nint)cached;
                         bool eq = true;
-                        for (int i = 0; i < n; i = i + 1) {
-                            if ((s[i] & 255) != (cached[i] & 255)) { eq = false; break; }
+                        int j = 0;
+                        while (j + 8 <= n) {
+                            if (NativeMemory.ReadUnaligned<ulong>(ptr + (nint)j) != NativeMemory.ReadUnaligned<ulong>(cptr + (nint)j)) {
+                                eq = false;
+                                break;
+                            }
+                            j = j + 8;
+                        }
+                        if (eq) {
+                            while (j < n) {
+                                if (NativeMemory.ReadUnaligned<byte>(ptr + (nint)j) != NativeMemory.ReadUnaligned<byte>(cptr + (nint)j)) {
+                                    eq = false;
+                                    break;
+                                }
+                                j = j + 1;
+                            }
                         }
                         if (eq) { return cached; }
                     }
@@ -360,7 +367,7 @@ public class BsonReader {
                 byte[] hex = new byte[24];
                 int di = 0;
                 for (int i = 0; i < 12; i = i + 1) {
-                    int v = buf[st + i] & 255;
+                    int v = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)(st + i)) & 255;
                     int h = (v >> 4) & 15;
                     int l = v & 15;
                     hex[di]     = (byte)(h < 10 ? h + 48 : h + 87);
@@ -413,19 +420,16 @@ public class BsonReader {
             throw new BsonException("string length " + Convert.ToString(n)
                 + " exceeds 512MB limit at byte " + Convert.ToString(pos));
         }
-        if (n > len - pos) {
-            throw new BsonException("truncated at byte "
-                + Convert.ToString(pos) + " (need " + Convert.ToString(n) + ")");
-        }
-        if ((buf[pos + n - 1] & 255) != 0) {
+        int p = pos;
+        if (n > len - p) { ThrowTruncatedNeed(n); }
+        if (NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)(p + n - 1)) != 0) {
             throw new BsonException("string missing NUL terminator at byte "
-                + Convert.ToString(pos + n));
+                + Convert.ToString(p + n));
         }
         int slen = n - 1;
-        int st = pos;
-        pos = pos + n;
+        pos = p + n;
         if (slen == 0) { return ""; }
-        return buf.ToStr(st, slen);
+        return buf.ToStr(p, slen);
     }
 
     // 12 字节 ObjectId → 24 位小写十六进制。
@@ -548,6 +552,7 @@ public class BsonReader {
 
     // 由 IEEE-754 位型还原 double：编译器内建 bitcast
     // （NativeMemory.AsF64，零开销、逐位精确）。
+    [AlwaysInline]
     public static double BitsDouble(long bits) {
         return NativeMemory.AsF64(bits);
     }
