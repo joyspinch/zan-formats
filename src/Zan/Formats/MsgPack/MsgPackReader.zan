@@ -14,7 +14,7 @@ public class MsgPackReader {
     nint bufPtr;
     int pos;
     int len;
-    string[] keyCache;
+    string[]? keyCache;
 
     // 包装整段字节。
     public MsgPackReader(byte[] data) {
@@ -139,7 +139,7 @@ public class MsgPackReader {
             }
             if ((orBits & 128) == 0) {
                 pos = st + n;
-                string[] kc = keyCache;
+                string[]? kc = keyCache;
                 if (kc == null) {
                     kc = new string[64];
                     keyCache = kc;

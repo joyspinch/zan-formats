@@ -12,14 +12,14 @@ public class Toml {
     public static int MaxDepth = 512;
 
     // 解析 TOML 文本；格式非法抛 TomlException（带行列号）。
-    public static JsonValue Parse(string src) {
+    public static JsonValue? Parse(string src) {
         return TomlParser.Parse(src);
     }
 
     public const long MaxFileBytes = 67108864L; // 64 MiB
 
     // 读取并解析文件；文件异常按 IO 异常抛，内容非法抛 TomlException。
-    public static JsonValue Load(string path) {
+    public static JsonValue? Load(string path) {
         if (path == null || path.Length == 0) {
             throw new IOException("Toml.Load: path is empty");
         }
@@ -202,7 +202,7 @@ public class Toml {
         for (int i = 0; i < n; i = i + 1) {
             int c = buf[i] & 255;
             if (c > 92 && c != 127) { continue; }
-            string rep = null;
+            string? rep = null;
             if (c == 34) { rep = "\\\""; }
             else if (c == 92) { rep = "\\\\"; }
             else if (c < 32) {

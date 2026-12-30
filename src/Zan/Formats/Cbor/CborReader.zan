@@ -17,7 +17,7 @@ public class CborReader {
     nint bufPtr;
     public int pos;
     public int len;
-    string[] keyCache;
+    string[]? keyCache;
 
     // 包装整段字节。
     public CborReader(byte[] data) {
@@ -217,7 +217,7 @@ public class CborReader {
             pos = p + n;
             return ls;
         }
-        string[] kc = keyCache;
+        string[]? kc = keyCache;
         if (kc == null) {
             kc = new string[128];
             keyCache = kc;

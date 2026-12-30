@@ -21,7 +21,7 @@ namespace Zan.Formats.Yaml;
 public class Yaml {
 
     // 解析 YAML 文本；非法输入抛 YamlException（带行号）。
-    public static JsonValue Parse(string src) {
+    public static JsonValue? Parse(string src) {
         YamlParser p = new YamlParser(src);
         return p.ParseDocument();
     }
@@ -29,7 +29,7 @@ public class Yaml {
     public const long MaxFileBytes = 67108864L; // 64 MiB
 
     // 读取并解析 YAML 文件。
-    public static JsonValue Load(string path) {
+    public static JsonValue? Load(string path) {
         if (path == null || path.Length == 0) {
             throw new IOException("Yaml.Load: path is empty");
         }

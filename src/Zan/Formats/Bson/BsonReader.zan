@@ -16,7 +16,7 @@ public class BsonReader {
     nint bufPtr;
     public int pos;
     public int len;
-    string[] keyCache;
+    string[]? keyCache;
 
     // 包装整段字节。
     public BsonReader(byte[] data) {

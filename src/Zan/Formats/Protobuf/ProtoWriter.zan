@@ -9,8 +9,8 @@ public class ProtoWriter {
 
     byte[] buf;
     int len;
-    List<int> openFields;
-    List<int> openMarks;
+    List<int>? openFields;
+    List<int>? openMarks;
 
     public ProtoWriter() {
         buf = new byte[256];
@@ -260,8 +260,8 @@ public class ProtoWriter {
             buf[at] = 0;
             len = mark + reserved;
         }
-        openFields.Add(field);
-        openMarks.Add(mark);
+        openFields!.Add(field);
+        openMarks!.Add(mark);
         return mark;
     }
 
@@ -273,7 +273,7 @@ public class ProtoWriter {
         int field = openFields[n - 1];
         int mark = openMarks[n - 1];
         openFields.RemoveAt(n - 1);
-        openMarks.RemoveAt(n - 1);
+        openMarks!.RemoveAt(n - 1);
         int tagSize = field <= 15 ? 1 : ProtoWriter.VarintSize(((long)field << 3) | 2L);
         int reserved = tagSize + 1;
         int payload = len - (mark + reserved);
@@ -303,7 +303,7 @@ public class ProtoWriter {
         len = 0;
         if (openFields != null) {
             openFields.Clear();
-            openMarks.Clear();
+            openMarks!.Clear();
         }
     }
     public static long DoubleBits(double v) { return NativeMemory.AsI64(v); }

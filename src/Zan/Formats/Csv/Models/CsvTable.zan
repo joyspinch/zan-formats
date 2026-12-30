@@ -8,14 +8,14 @@ namespace Zan.Formats.Csv;
 public class CsvTable {
     internal string rawSrc;
     internal nint rawPtr;
-    internal int[] cellOff;
-    internal int[] cellLen;
-    internal int[] rowStarts;
-    internal List<string> escStrings;
+    internal int[]? cellOff;
+    internal int[]? cellLen;
+    internal int[]? rowStarts;
+    internal List<string>? escStrings;
     internal int cellCount;
     internal int recordCount;
-    internal List<string> _header;
-    internal List<List<string>> _rows;
+    internal List<string>? _header;
+    internal List<List<string>>? _rows;
 
     public CsvTable() {
         this.rawSrc = "";
@@ -49,20 +49,20 @@ public class CsvTable {
 
     // 表头字段数（未解析出记录返回 0）。
     public int HeaderCount() {
-        if (this._header != null) { return this._header.Count; }
+        if (this._header != null) { return this._header!.Count; }
         return this.recordCount > 0 ? (this.rowStarts[1] - this.rowStarts[0]) : 0;
     }
 
     // 数据行数（不含表头）。
     public int RowCount() {
-        if (this._rows != null) { return this._rows.Count; }
+        if (this._rows != null) { return this._rows!.Count; }
         return this.recordCount > 1 ? (this.recordCount - 1) : 0;
     }
 
     // 指定数据行的字段数。
     public int RowFieldCount(int row) {
         if (this._rows != null) {
-            return (row >= 0 && row < this._rows.Count) ? this._rows[row].Count : 0;
+            return (row >= 0 && row < this._rows!.Count) ? this._rows[row].Count : 0;
         }
         if (row < 0 || row >= this.recordCount - 1) { return 0; }
         return this.rowStarts[row + 2] - this.rowStarts[row + 1];
@@ -71,7 +71,7 @@ public class CsvTable {
     // 取表头第 col 个字段（越界返回 ""）。
     public string HeaderCell(int col) {
         if (this._header != null) {
-            return (col >= 0 && col < this._header.Count) ? this._header[col] : "";
+            return (col >= 0 && col < this._header!.Count) ? this._header[col] : "";
         }
         if (this.recordCount <= 0 || col < 0) { return ""; }
         int start = this.rowStarts[0];
@@ -83,7 +83,7 @@ public class CsvTable {
     // 零分配读取表头第 col 个字段的只读视图。
     public StringView HeaderView(int col) {
         if (this._header != null) {
-            if (col < 0 || col >= this._header.Count) { return new StringView((nint)0, 0); }
+            if (col < 0 || col >= this._header!.Count) { return new StringView((nint)0, 0); }
             string s = this._header[col];
             return new StringView((nint)s, s.Length);
         }
@@ -97,7 +97,7 @@ public class CsvTable {
     // 读取第 row 行第 col 列字段（越界返回 ""）。
     public string Cell(int row, int col) {
         if (this._rows != null) {
-            if (row < 0 || row >= this._rows.Count) { return ""; }
+            if (row < 0 || row >= this._rows!.Count) { return ""; }
             List<string> r = this._rows[row];
             return (col >= 0 && col < r.Count) ? r[col] : "";
         }
@@ -109,9 +109,9 @@ public class CsvTable {
     }
 
     // 零分配读取第 row 行第 col 列字段的只读视图。
-    public StringView CellView(int row, int col) {
+    public StringView? CellView(int row, int col) {
         if (this._rows != null) {
-            if (row < 0 || row >= this._rows.Count) { return new StringView((nint)0, 0); }
+            if (row < 0 || row >= this._rows!.Count) { return new StringView((nint)0, 0); }
             List<string> r = this._rows[row];
             if (col < 0 || col >= r.Count) { return new StringView((nint)0, 0); }
             string s = r[col];
@@ -125,7 +125,7 @@ public class CsvTable {
     }
 
     // 表头记录（按需物化；未解析出任何记录时为空列表）。
-    public List<string> Header() {
+    public List<string>? Header() {
         if (this._header != null) { return this._header; }
         if (this.recordCount <= 0) {
             this._header = new List<string>();
@@ -142,7 +142,7 @@ public class CsvTable {
     }
 
     // 数据记录列表（按需物化；高频读取优先使用 RowCount/Cell/CellView）。
-    public List<List<string>> Rows() {
+    public List<List<string>>? Rows() {
         if (this._rows != null) { return this._rows; }
         if (this.recordCount <= 1) {
             this._rows = new List<List<string>>();
@@ -164,7 +164,7 @@ public class CsvTable {
     }
 
     // 按表头名取整列；名字不存在时返回 null（直扫 Tape，不触发整表 Rows() 物化）。
-    public List<string> Column(string name) {
+    public List<string>? Column(string name) {
         if (name == null) { return null; }
         int at = -1;
         int hc = this.HeaderCount();

@@ -21,7 +21,7 @@ public class YamlParser {
     Dict<string, int> anchorWeights;
     int aliasExpansions;
     int logicalNodes;
-    string[] keyCache;
+    string[]? keyCache;
     int cur;
     int lineCount;
     int lastLineNo;  // 刚消费行的行号（cur 推进后报错用）
@@ -142,8 +142,8 @@ public class YamlParser {
     // ===== 主入口 =====
 
     // 解析单个文档；文件里出现第二个文档（再次 ---）即报错。
-    public JsonValue ParseDocument() {
-        JsonValue v = ParseBlock(0, 0);
+    public JsonValue? ParseDocument() {
+        JsonValue? v = ParseBlock(0, 0);
         SkipIgnorable();
         if (cur < lineCount) {
             string t = lineTexts[cur];
@@ -179,7 +179,7 @@ public class YamlParser {
     // 最小缩进）。内容缺席返回 null。depth 是块嵌套深度（ParseBlock
     // ↔ ParseMap/ParseSeq 互递归每层 +1），与 FlowValue 的 512 上限
     // 对齐——无上限的恶意缩进输入会先于一切报错栈溢出。
-    JsonValue ParseBlock(int minIndent, int depth) {
+    JsonValue? ParseBlock(int minIndent, int depth) {
         SkipIgnorable();
         if (AtDocMarker()) { return null; }
         if (cur >= lineCount) { return null; }
@@ -240,7 +240,7 @@ public class YamlParser {
             while (vstart < tl && (t[vstart] & 255) == 32) { vstart = vstart + 1; }
             Advance();
             string anchor = "";
-            JsonValue val;
+            JsonValue? val;
             int vc0 = vstart < tl ? (t[vstart] & 255) : 0;
             if (vc0 == 38) {  // &anchor
                 int sp = vstart + 1;
@@ -316,7 +316,7 @@ public class YamlParser {
             if (!IsSeqLine(t)) { break; }
             if (t.Length == 1) {  // "-" 单独一行
                 Advance();
-                JsonValue child = ParseBlock(indent + 1, depth + 1);
+                JsonValue? child = ParseBlock(indent + 1, depth + 1);
                 if (child == null) { child = JsonValue.NewNull(); }
                 items.Add(child);
                 continue;
@@ -341,7 +341,7 @@ public class YamlParser {
             // 压缩形式：把剩余内容回灌为 contentCol 列的虚拟行。
             lineIndents[cur] = contentCol;
             lineTexts[cur] = rest;
-            JsonValue item = ParseBlock(contentCol, depth + 1);
+            JsonValue? item = ParseBlock(contentCol, depth + 1);
             if (item == null) { item = JsonValue.NewNull(); }
             items.Add(item);
         }
@@ -350,7 +350,7 @@ public class YamlParser {
 
     // ===== 裸标量节点（根/序列压缩项） =====
 
-    JsonValue ParseBareNode(int depth) {
+    JsonValue? ParseBareNode(int depth) {
         string t = lineTexts[cur];
         int indent = lineIndents[cur];
         Advance();
@@ -367,7 +367,7 @@ public class YamlParser {
             while (sp < tl && (t[sp] & 255) != 32) { sp = sp + 1; }
             string anchor = t.Substring(1, sp - 1);
             int nodesBefore = logicalNodes;
-            JsonValue v;
+            JsonValue? v;
             if (sp >= tl) {
                 v = ParseBlock(indent + 1, depth + 1);
                 if (v == null) { CountNode(1); v = JsonValue.NewNull(); }
@@ -409,7 +409,7 @@ public class YamlParser {
         }
         string trimmed = StripComment(rest);
         string name = trimmed.Substring(1);
-        JsonValue found = null;
+        JsonValue found;
         if (!anchors.TryGetValue(name, out found)) {
             throw new YamlException("unknown alias '*" + name + "' (line "
                 + Convert.ToString(lastLineNo) + ")");
@@ -824,7 +824,7 @@ public class YamlParser {
     JsonValue FlowScalar(string s, ref int at) {
         int c = s[at] & 255;
         if (c == 34) {  // 双引
-            StringBuilder sb = null;
+            StringBuilder? sb = null;
             at = at + 1;
             int chunkStart = at;
             int n = s.Length;
@@ -855,7 +855,7 @@ public class YamlParser {
                 + Convert.ToString(lastLineNo) + ")");
         }
         if (c == 39) {  // 单引
-            StringBuilder sb = null;
+            StringBuilder? sb = null;
             at = at + 1;
             int chunkStart = at;
             int n = s.Length;
@@ -976,7 +976,7 @@ public class YamlParser {
     }
 
     string DecodeDoubleQuotedSlice(string t, int sliceStart, int sliceEnd) {
-        StringBuilder sb = null;
+        StringBuilder? sb = null;
         int at = sliceStart + 1;
         int start = at;
         nint tp = (nint)t;
@@ -1007,7 +1007,7 @@ public class YamlParser {
     }
 
     string DecodeSingleQuotedSlice(string t, int sliceStart, int sliceEnd) {
-        StringBuilder sb = null;
+        StringBuilder? sb = null;
         int at = sliceStart + 1;
         int start = at;
         nint tp = (nint)t;
