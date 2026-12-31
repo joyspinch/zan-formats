@@ -952,12 +952,12 @@ public class TomlParser {
             }
             if (hit) {
                 if (sb == null) { sb = new StringBuilder(); }
-                if (i > start) { sb.Append(t.Substring(start, i - start)); }
+                if (i > start) { sb.Append(new StringView((nint)t + (nint)start, i - start)); }
                 start = i + 1;
             }
         }
         if (sb == null) { return t; }
-        if (n > start) { sb.Append(t.Substring(start, n - start)); }
+        if (n > start) { sb.Append(new StringView((nint)t + (nint)start, n - start)); }
         return sb.ToString();
     }
 
