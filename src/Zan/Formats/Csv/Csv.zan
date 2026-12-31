@@ -134,7 +134,7 @@ public class Csv {
                 while (loMask != 0UL) {
                     int bIdx = BitOperations.TrailingZeroCount(loMask) >> 3;
                     int hit = i + bIdx;
-                    int delim = text[hit] & 255;
+                    int delim = (int)NativeMemory.ReadUnaligned<byte>(tPtr + (nint)hit);
                     if (delim == sep) {
                         int curRecLen = cellCount - curRecStart;
                         if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1, maxFields); }
@@ -152,7 +152,7 @@ public class Csv {
                         cellOff[cellCount] = fieldStart;
                         cellLen[cellCount] = hit - fieldStart;
                         cellCount = cellCount + 1;
-                        int next = (delim == 13 && hit + 1 < n && (text[hit + 1] & 255) == 10)
+                        int next = (delim == 13 && hit + 1 < n && NativeMemory.ReadUnaligned<byte>(tPtr + (nint)(hit + 1)) == 10)
                             ? (hit + 2) : (hit + 1);
                         fieldStart = next;
                         i = next;
@@ -175,7 +175,7 @@ public class Csv {
                     while (hiMask != 0UL) {
                         int bIdx = BitOperations.TrailingZeroCount(hiMask) >> 3;
                         int hit = i + 8 + bIdx;
-                        int delim = text[hit] & 255;
+                        int delim = (int)NativeMemory.ReadUnaligned<byte>(tPtr + (nint)hit);
                         if (delim == sep) {
                             int curRecLen = cellCount - curRecStart;
                             if (curRecLen >= maxFields) { Csv.ThrowTooManyFields(curRecLen + 1, maxFields); }
@@ -193,7 +193,7 @@ public class Csv {
                             cellOff[cellCount] = fieldStart;
                             cellLen[cellCount] = hit - fieldStart;
                             cellCount = cellCount + 1;
-                            int next = (delim == 13 && hit + 1 < n && (text[hit + 1] & 255) == 10)
+                            int next = (delim == 13 && hit + 1 < n && NativeMemory.ReadUnaligned<byte>(tPtr + (nint)(hit + 1)) == 10)
                                 ? (hit + 2) : (hit + 1);
                             fieldStart = next;
                             i = next;
@@ -413,55 +413,219 @@ public class Csv {
         return Csv.RowToTextSep(fields, ",");
     }
 
-    // 直接将转义后字段追加到目标 StringBuilder（无须引号时零临时分配）。
-    private static void AppendEscapedSep(StringBuilder sb, string field, string separator, int sepChar) {
+    [AlwaysInline]
+    private static void EnsureOutBuf(ref byte[] buf, int pos, int need) {
+        if ((uint)need > (uint)(buf.Length - pos)) {
+            Csv.GrowOutBufSlow(ref buf, pos, need);
+        }
+    }
+
+    [Cold]
+    private static void GrowOutBufSlow(ref byte[] buf, int pos, int need) {
+        long req = (long)pos + (long)need;
+        long cap = buf.Length < 256 ? 256L : (long)buf.Length * 2L;
+        while (cap < req) { cap = cap * 2L; }
+        if (cap > 2147483647L) { cap = req; }
+        byte[] grown = new byte[(int)cap];
+        if (pos > 0) { NativeMemory.Copy((nint)grown, (nint)buf, pos); }
+        buf = grown;
+    }
+
+    [AlwaysInline]
+    private static bool NeedsQuoteSingleSep(nint fp, int flen, int sepChar,
+                                            Vector128 vSep, Vector128 vQuote, Vector128 vLf, Vector128 vCr) {
+        int i = 0;
+        if (flen >= 16) {
+            while (flen - i >= 16) {
+                Vector128 chunk = Vector128.Load(fp + (nint)i);
+                Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vSep), Vector128.Equals(chunk, vQuote));
+                Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vLf), Vector128.Equals(chunk, vCr));
+                Vector128 matched = Vector128.Or(m1, m2);
+                if (matched.Low != 0L || matched.High != 0L) { return true; }
+                i = i + 16;
+            }
+        }
+        while (i < flen) {
+            int c = (int)NativeMemory.ReadUnaligned<byte>(fp + (nint)i);
+            if (c == sepChar || c == 34 || c == 10 || c == 13) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    [AlwaysInline]
+    private static void AppendFieldBytes(ref byte[] buf, ref int pos, string field, string separator, int sepChar,
+                                         Vector128 vSep, Vector128 vQuote, Vector128 vLf, Vector128 vCr) {
         if (field == null || field.Length == 0) { return; }
         int flen = field.Length;
         nint fPtr = (nint)field;
-        bool needQuote = false;
+        bool needQuote;
         if (sepChar >= 0) {
-            for (int i = 0; i < flen; i = i + 1) {
-                int c = field[i] & 255;
-                if (c == sepChar || c == 34 || c == 10 || c == 13) {
-                    needQuote = true;
-                    break;
-                }
-            }
+            needQuote = Csv.NeedsQuoteSingleSep(fPtr, flen, sepChar, vSep, vQuote, vLf, vCr);
         } else {
-            if (separator != null && field.IndexOf(separator, 0) >= 0) { needQuote = true; }
-            else if (field.IndexOf("\"", 0) >= 0 || field.IndexOf("\n", 0) >= 0 || field.IndexOf("\r", 0) >= 0) { needQuote = true; }
+            needQuote = (separator != null && field.IndexOf(separator, 0) >= 0)
+                || field.IndexOf("\"", 0) >= 0 || field.IndexOf("\n", 0) >= 0 || field.IndexOf("\r", 0) >= 0;
         }
         if (!needQuote) {
-            sb.Append(field);
+            Csv.EnsureOutBuf(ref buf, pos, flen);
+            NativeMemory.Copy((nint)buf + (nint)pos, fPtr, flen);
+            pos = pos + flen;
             return;
         }
-        sb.Append("\"");
+        Csv.AppendQuotedFieldBytes(ref buf, ref pos, field, fPtr, flen);
+    }
+
+    [NoInline]
+    private static void AppendQuotedFieldBytes(ref byte[] buf, ref int pos, string field, nint fPtr, int flen) {
+        Csv.EnsureOutBuf(ref buf, pos, flen + 2);
+        NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)pos, (byte)34);
+        pos = pos + 1;
         int last = 0;
         while (last < flen) {
             int hit = Buffer.IndexOf(field, last, flen - last, (byte)34);
             if (hit < 0) {
-                sb.Append(new StringView(fPtr + (nint)last, flen - last));
+                int rem = flen - last;
+                Csv.EnsureOutBuf(ref buf, pos, rem + 1);
+                NativeMemory.Copy((nint)buf + (nint)pos, fPtr + (nint)last, rem);
+                pos = pos + rem;
                 break;
             }
-            if (hit > last) { sb.Append(new StringView(fPtr + (nint)last, hit - last)); }
-            sb.Append("\"\"");
+            int run = hit - last;
+            Csv.EnsureOutBuf(ref buf, pos, run + 2);
+            if (run > 0) {
+                NativeMemory.Copy((nint)buf + (nint)pos, fPtr + (nint)last, run);
+                pos = pos + run;
+            }
+            NativeMemory.WriteUnaligned<ushort>((nint)buf + (nint)pos, (ushort)0x2222);
+            pos = pos + 2;
             last = hit + 1;
         }
-        sb.Append("\"");
+        Csv.EnsureOutBuf(ref buf, pos, 1);
+        NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)pos, (byte)34);
+        pos = pos + 1;
     }
 
     // 把一条记录写为一行（自定义分隔符，不含行尾换行符）。
     public static string RowToTextSep(List<string> fields, string separator) {
         if (fields == null) { return ""; }
         string sep = separator != null ? separator : ",";
-        int sepChar = sep.Length == 1 ? (sep[0] & 255) : -1;
-        StringBuilder sb = new StringBuilder();
+        int sepLen = sep.Length;
+        int sepChar = sepLen == 1 ? (sep[0] & 255) : -1;
         int n = fields.Count;
+        byte[] buf = new byte[n > 0 ? (n * 16 + 32) : 32];
+        int pos = 0;
+        Vector128 vSep = Vector128.Create((byte)(sepChar >= 0 ? sepChar : 44));
+        Vector128 vQuote = Vector128.Create((byte)34);
+        Vector128 vLf = Vector128.Create((byte)10);
+        Vector128 vCr = Vector128.Create((byte)13);
+        nint sepPtr = sepLen > 0 ? (nint)sep : (nint)0;
         for (int i = 0; i < n; i = i + 1) {
-            if (i > 0) { sb.Append(sep); }
-            Csv.AppendEscapedSep(sb, fields[i], sep, sepChar);
+            if (i > 0) {
+                if (sepChar >= 0) {
+                    Csv.EnsureOutBuf(ref buf, pos, 1);
+                    NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)pos, (byte)sepChar);
+                    pos = pos + 1;
+                } else if (sepLen > 0) {
+                    Csv.EnsureOutBuf(ref buf, pos, sepLen);
+                    NativeMemory.Copy((nint)buf + (nint)pos, sepPtr, sepLen);
+                    pos = pos + sepLen;
+                }
+            }
+            Csv.AppendFieldBytes(ref buf, ref pos, fields[i], sep, sepChar, vSep, vQuote, vLf, vCr);
         }
-        return sb.ToString();
+        return pos == 0 ? "" : StringBuilder.AllocStringFromPtr((nint)buf, pos);
+    }
+
+    private static int SerializeSepIntoBuf(List<List<string>> rows, string separator, ref byte[] buf) {
+        int nr = rows.Count;
+        string sep = separator != null ? separator : ",";
+        int sepLen = sep.Length;
+        int sepChar = sepLen == 1 ? (sep[0] & 255) : -1;
+        int pos = 0;
+        nint dstBase = (nint)buf;
+        int cap = buf.Length;
+        if (sepChar >= 0) {
+            byte sepByte = (byte)sepChar;
+            Vector128 vSep = Vector128.Create(sepByte);
+            Vector128 vQuote = Vector128.Create((byte)34);
+            Vector128 vLf = Vector128.Create((byte)10);
+            Vector128 vCr = Vector128.Create((byte)13);
+            for (int r = 0; r < nr; r = r + 1) {
+                List<string> fields = rows[r];
+                if (fields != null) {
+                    int nf = fields.Count;
+                    for (int i = 0; i < nf; i = i + 1) {
+                        string field = fields[i];
+                        int flen = field != null ? field.Length : 0;
+                        if (pos + flen + 3 > cap) {
+                            Csv.GrowOutBufSlow(ref buf, pos, flen + 3);
+                            dstBase = (nint)buf;
+                            cap = buf.Length;
+                        }
+                        if (i > 0) {
+                            NativeMemory.WriteUnaligned<byte>(dstBase + (nint)pos, sepByte);
+                            pos = pos + 1;
+                        }
+                        if (flen == 0) { continue; }
+                        nint fPtr = (nint)field;
+                        if (flen < 16) {
+                            bool needQ = false;
+                            nint outP = dstBase + (nint)pos;
+                            for (int k = 0; k < flen; k = k + 1) {
+                                byte b = NativeMemory.ReadUnaligned<byte>(fPtr + (nint)k);
+                                if (b == sepByte || b == 34 || b == 10 || b == 13) { needQ = true; break; }
+                                NativeMemory.WriteUnaligned<byte>(outP + (nint)k, b);
+                            }
+                            if (!needQ) {
+                                pos = pos + flen;
+                            } else {
+                                Csv.AppendQuotedFieldBytes(ref buf, ref pos, field, fPtr, flen);
+                                dstBase = (nint)buf;
+                                cap = buf.Length;
+                            }
+                        } else if (!Csv.NeedsQuoteSingleSep(fPtr, flen, sepChar, vSep, vQuote, vLf, vCr)) {
+                            NativeMemory.Copy(dstBase + (nint)pos, fPtr, flen);
+                            pos = pos + flen;
+                        } else {
+                            Csv.AppendQuotedFieldBytes(ref buf, ref pos, field, fPtr, flen);
+                            dstBase = (nint)buf;
+                            cap = buf.Length;
+                        }
+                    }
+                }
+                if (pos + 1 > cap) {
+                    Csv.GrowOutBufSlow(ref buf, pos, 1);
+                    dstBase = (nint)buf;
+                    cap = buf.Length;
+                }
+                NativeMemory.WriteUnaligned<byte>(dstBase + (nint)pos, (byte)10);
+                pos = pos + 1;
+            }
+            return pos;
+        }
+        Vector128 vSep2 = Vector128.Create((byte)44);
+        Vector128 vQuote2 = Vector128.Create((byte)34);
+        Vector128 vLf2 = Vector128.Create((byte)10);
+        Vector128 vCr2 = Vector128.Create((byte)13);
+        nint sepPtr = sepLen > 0 ? (nint)sep : (nint)0;
+        for (int r = 0; r < nr; r = r + 1) {
+            List<string> fields = rows[r];
+            if (fields != null) {
+                int nf = fields.Count;
+                for (int i = 0; i < nf; i = i + 1) {
+                    if (i > 0 && sepLen > 0) {
+                        Csv.EnsureOutBuf(ref buf, pos, sepLen);
+                        NativeMemory.Copy((nint)buf + (nint)pos, sepPtr, sepLen);
+                        pos = pos + sepLen;
+                    }
+                    Csv.AppendFieldBytes(ref buf, ref pos, fields[i], sep, -1, vSep2, vQuote2, vLf2, vCr2);
+                }
+            }
+            Csv.EnsureOutBuf(ref buf, pos, 1);
+            NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)pos, (byte)10);
+            pos = pos + 1;
+        }
+        return pos;
     }
 
     // 把行列表序列化为 CSV 文本（逗号分隔），每条记录
@@ -471,25 +635,32 @@ public class Csv {
     }
 
     // 把行列表序列化为 CSV 文本（自定义分隔符），每条
-    // 记录以 '\n' 结尾（共享单 StringBuilder 零逐行临时串）。
+    // 记录以 '\n' 结尾（扁平字节缓冲 + Vector128 16B 扫描）。
     public static string SerializeSep(List<List<string>> rows, string separator) {
         if (rows == null) { return ""; }
         int nr = rows.Count;
-        string sep = separator != null ? separator : ",";
-        int sepChar = sep.Length == 1 ? (sep[0] & 255) : -1;
         int initCap = nr > 2000000 ? 96000000 : (nr * 48 + 32);
-        StringBuilder sb = new StringBuilder(initCap);
-        for (int r = 0; r < nr; r = r + 1) {
-            List<string> fields = rows[r];
-            if (fields != null) {
-                int nf = fields.Count;
-                for (int i = 0; i < nf; i = i + 1) {
-                    if (i > 0) { sb.Append(sep); }
-                    Csv.AppendEscapedSep(sb, fields[i], sep, sepChar);
-                }
-            }
-            sb.Append("\n");
-        }
-        return sb.ToString();
+        byte[] buf = new byte[initCap];
+        int pos = Csv.SerializeSepIntoBuf(rows, separator, ref buf);
+        return pos == 0 ? "" : StringBuilder.AllocStringFromPtr((nint)buf, pos);
+    }
+
+    // 把行列表直接序列化为 UTF-8 字节数组（逗号分隔，零 string 分配）。
+    public static byte[] SerializeBytes(List<List<string>> rows) {
+        return Csv.SerializeSepBytes(rows, ",");
+    }
+
+    // 把行列表直接序列化为 UTF-8 字节数组（自定义分隔符，零 string 分配）。
+    public static byte[] SerializeSepBytes(List<List<string>> rows, string separator) {
+        if (rows == null) { return new byte[0]; }
+        int nr = rows.Count;
+        int initCap = nr > 2000000 ? 96000000 : (nr * 48 + 32);
+        byte[] buf = new byte[initCap];
+        int pos = Csv.SerializeSepIntoBuf(rows, separator, ref buf);
+        if (pos == 0) { return new byte[0]; }
+        if (pos == buf.Length) { return buf; }
+        byte[] res = new byte[pos];
+        NativeMemory.Copy((nint)res, (nint)buf, pos);
+        return res;
     }
 }

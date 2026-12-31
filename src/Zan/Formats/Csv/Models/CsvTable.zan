@@ -109,7 +109,7 @@ public class CsvTable {
     }
 
     // 零分配读取第 row 行第 col 列字段的只读视图。
-    public StringView? CellView(int row, int col) {
+    public StringView CellView(int row, int col) {
         if (this._rows != null) {
             if (row < 0 || row >= this._rows!.Count) { return new StringView((nint)0, 0); }
             List<string> r = this._rows[row];

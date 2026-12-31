@@ -736,4 +736,207 @@ public class CborReader {
         }
         return v;
     }
+
+    // ===== 零 DOM 流式读取 API（无 JsonValue 装箱与 Dict/List 分配） =====
+
+    [AlwaysInline]
+    public int Position() { return pos; }
+
+    [AlwaysInline]
+    public int Remaining() { return len - pos; }
+
+    [AlwaysInline]
+    public bool IsEof() { return pos >= len; }
+
+    [AlwaysInline]
+    public int PeekMajor() {
+        int p = pos;
+        if (p >= len) { return -1; }
+        return (NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255) >> 5;
+    }
+
+    [AlwaysInline]
+    public bool TryReadNull() {
+        int p = pos;
+        if (p < len) {
+            int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+            if (ib == 246 || ib == 247) {
+                pos = p + 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [AlwaysInline]
+    public bool ReadBool() {
+        int ib = U8();
+        if (ib == 244) { return false; }
+        if (ib == 245) { return true; }
+        throw new CborException("expected bool at byte " + Convert.ToString(pos - 1));
+    }
+
+    [AlwaysInline]
+    public long ReadInt64() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        int major = ib >> 5;
+        int ai = ib & 31;
+        if (major == 0) {
+            return ai < 24 ? (long)ai : Arg(ai);
+        }
+        if (major == 1) {
+            return ai < 24 ? (-1L - (long)ai) : (-1L - Arg(ai));
+        }
+        throw new CborException("expected integer at byte " + Convert.ToString(p));
+    }
+
+    [AlwaysInline]
+    public double ReadDouble() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        int major = ib >> 5;
+        int ai = ib & 31;
+        if (major == 7) {
+            if (ai == 27) { return BitsDouble(U64BE()); }
+            if (ai == 26) { return BitsSingle((int)U32BE()); }
+            if (ai == 25) { return BitsHalf(U16BE()); }
+        } else if (major == 0) {
+            long v = ai < 24 ? (long)ai : Arg(ai);
+            return v >= 0 ? (double)v : U64ToDouble(v);
+        } else if (major == 1) {
+            long n = ai < 24 ? (long)ai : Arg(ai);
+            return n >= 0 ? (double)(-1L - n) : (0.0 - (1.0 + U64ToDouble(n)));
+        }
+        throw new CborException("expected number at byte " + Convert.ToString(p));
+    }
+
+    [AlwaysInline]
+    public string ReadTextString() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if ((ib >> 5) != 3) {
+            throw new CborException("expected text string at byte " + Convert.ToString(p));
+        }
+        int ai = ib & 31;
+        if (ai < 24) { return TakeStr(ai); }
+        if (ai == 31) { return TakeChunksStr(3); }
+        return TakeStr(ArgLen(Arg(ai)));
+    }
+
+    [AlwaysInline]
+    public string ReadMapKey() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if ((ib >> 5) != 3) {
+            throw new CborException("expected text string map key at byte " + Convert.ToString(p));
+        }
+        int ai = ib & 31;
+        if (ai < 24) { return TakeCachedKey(ai); }
+        if (ai == 31) { return TakeChunksStr(3); }
+        return TakeCachedKey(ArgLen(Arg(ai)));
+    }
+
+    public byte[] ReadByteString() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if ((ib >> 5) != 2) {
+            throw new CborException("expected byte string at byte " + Convert.ToString(p));
+        }
+        int ai = ib & 31;
+        if (ai < 24) { return Take(ai); }
+        if (ai == 31) { return TakeChunks(2); }
+        return Take(ArgLen(Arg(ai)));
+    }
+
+    [AlwaysInline]
+    public int ReadArrayHeader() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if ((ib >> 5) != 4) {
+            throw new CborException("expected array header at byte " + Convert.ToString(p));
+        }
+        int ai = ib & 31;
+        if (ai == 31) { return -1; }
+        return ai < 24 ? ai : ArgLen(Arg(ai));
+    }
+
+    [AlwaysInline]
+    public int ReadMapHeader() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int ib = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if ((ib >> 5) != 5) {
+            throw new CborException("expected map header at byte " + Convert.ToString(p));
+        }
+        int ai = ib & 31;
+        if (ai == 31) { return -1; }
+        return ai < 24 ? ai : ArgLen(Arg(ai));
+    }
+
+    public void SkipValue() {
+        SkipValueDepth(0);
+    }
+
+    private void SkipValueDepth(int depth) {
+        if (depth > 512) { ThrowNestingTooDeep(); }
+        int ib = U8();
+        int major = ib >> 5;
+        int ai = ib & 31;
+        if (major == 0 || major == 1) {
+            if (ai >= 24) { Arg(ai); }
+            return;
+        }
+        if (major == 2 || major == 3) {
+            if (ai == 31) {
+                while (!AtBreak()) { SkipValueDepth(depth + 1); }
+                return;
+            }
+            int n = ai < 24 ? ai : ArgLen(Arg(ai));
+            if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); }
+            pos = pos + n;
+            return;
+        }
+        if (major == 4) {
+            if (ai == 31) {
+                while (!AtBreak()) { SkipValueDepth(depth + 1); }
+                return;
+            }
+            int n = ai < 24 ? ai : ArgLen(Arg(ai));
+            for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); }
+            return;
+        }
+        if (major == 5) {
+            if (ai == 31) {
+                while (!AtBreak()) { SkipValueDepth(depth + 1); SkipValueDepth(depth + 1); }
+                return;
+            }
+            int n = ai < 24 ? ai : ArgLen(Arg(ai));
+            for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); SkipValueDepth(depth + 1); }
+            return;
+        }
+        if (major == 6) {
+            if (ai == 31) { throw new CborException("indefinite tag at byte " + Convert.ToString(pos)); }
+            Arg(ai);
+            SkipValueDepth(depth + 1);
+            return;
+        }
+        if (ai == 25) { if (2 > len - pos) { ThrowTruncatedNeed(2); } pos = pos + 2; return; }
+        if (ai == 26) { if (4 > len - pos) { ThrowTruncatedNeed(4); } pos = pos + 4; return; }
+        if (ai == 27) { if (8 > len - pos) { ThrowTruncatedNeed(8); } pos = pos + 8; return; }
+        if (ai == 24) { U8(); return; }
+    }
 }

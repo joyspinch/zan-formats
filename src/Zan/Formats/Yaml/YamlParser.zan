@@ -4,8 +4,8 @@ using Zan.Json;
 namespace Zan.Formats.Yaml;
 
 // YAML core 子集解析器：按行游标递归下降。块映射/块序列（含
-// `- key: v` 压缩嵌套——用"虚拟行回灌"统一处理）、流式集合（可跨
-// 行拼接）、四种标量（plain/单引/双引/块标量 | 与 > 含 chomping）、
+// `- key: v` 压缩嵌套——用"虚拟行切片偏移回灌"统一处理，零行串分配）、
+// 流式集合（可跨行拼接）、四种标量（plain/单引/双引/块标量 | 与 > 含 chomping）、
 // 锚点 &amp;x 与别名 *x、core schema 类型推断。映射保持出现顺序
 // （JsonValue 本身有序）。多文档、标签、合并键不支持（明确报错或
 // 按普通键，见 README）。
@@ -13,9 +13,12 @@ public class YamlParser {
     // 预分配空白池，用于块标量相对缩进的零临时串输出。
     private static string SpacePool = "                                ";
 
-    // 扁平词法行三列存储（零 YamlLine 堆对象分配）。
+    // 原始输入与裸指针，配合扁平词法行四列存储实现零行子串分配。
+    string rawSrc;
+    nint rawPtr;
     List<int> lineIndents;
-    List<string> lineTexts;
+    List<int> lineStarts;
+    List<int> lineLens;
     List<int> lineNos;
     Dict<string, JsonValue> anchors;
     Dict<string, int> anchorWeights;
@@ -25,6 +28,17 @@ public class YamlParser {
     int cur;
     int lineCount;
     int lastLineNo;  // 刚消费行的行号（cur 推进后报错用）
+
+    [AlwaysInline]
+    int B(int idx) {
+        return (int)NativeMemory.ReadUnaligned<byte>(rawPtr + (nint)idx);
+    }
+
+    [AlwaysInline]
+    string SliceStr(int start, int len) {
+        if (len <= 0) { return ""; }
+        return StringBuilder.AllocStringFromPtr(rawPtr + (nint)start, len);
+    }
 
     // 推进游标：先记行号再前进，之后的报错引用 lastLineNo——
     // 直接写 lineNos[cur] 会越界（键在最后一行时 cur == lineCount）。
@@ -37,7 +51,8 @@ public class YamlParser {
     public YamlParser(string src) {
         if (src == null) { src = ""; }
         lineIndents = new List<int>();
-        lineTexts = new List<string>();
+        lineStarts = new List<int>();
+        lineLens = new List<int>();
         lineNos = new List<int>();
         anchors = new Dict<string, JsonValue>();
         anchorWeights = new Dict<string, int>();
@@ -51,6 +66,8 @@ public class YamlParser {
             && (src[2] & 255) == 191) {
             src = src.Substring(3);
         }
+        rawSrc = src;
+        rawPtr = (nint)src;
         SplitLines(src);
         SkipPrologue();
     }
@@ -60,53 +77,56 @@ public class YamlParser {
         int n = src.Length;
         int estLines = (n >> 4) + 8;
         lineIndents.Reserve(estLines);
-        lineTexts.Reserve(estLines);
+        lineStarts.Reserve(estLines);
+        lineLens.Reserve(estLines);
         lineNos.Reserve(estLines);
-        nint sp = (nint)src;
+        nint sp = rawPtr;
         bool hasCr = n > 0 && Buffer.IndexOf(src, 0, n, (byte)13) >= 0;
         if (!hasCr) {
             int lineStart = 0;
             while (lineStart <= n) {
                 int nl = lineStart < n ? Buffer.IndexOf(src, lineStart, n - lineStart, (byte)10) : -1;
                 int lineEnd = nl < 0 ? n : nl;
-                PushLineSlice(src, sp, lineStart, lineEnd, lineNo);
+                PushLineSlice(sp, lineStart, lineEnd, lineNo);
                 lineNo = lineNo + 1;
                 if (nl < 0) { break; }
                 lineStart = nl + 1;
             }
-            lineCount = lineTexts.Count;
+            lineCount = lineStarts.Count;
             return;
         }
         int lineStart2 = 0;
         int i = 0;
         while (i <= n) {
-            int c = i < n ? (src[i] & 255) : 10;
+            int c = i < n ? (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)i) : 10;
             if (c == 13 || c == 10) {
-                PushLineSlice(src, sp, lineStart2, i, lineNo);
+                PushLineSlice(sp, lineStart2, i, lineNo);
                 lineNo = lineNo + 1;
                 i = i + 1;
-                if (c == 13 && i < n && (src[i] & 255) == 10) { i = i + 1; }
+                if (c == 13 && i < n && NativeMemory.ReadUnaligned<byte>(sp + (nint)i) == 10) { i = i + 1; }
                 lineStart2 = i;
             } else {
                 i = i + 1;
             }
         }
-        lineCount = lineTexts.Count;
+        lineCount = lineStarts.Count;
     }
 
-    void PushLineSlice(string src, nint sp, int lineStart, int lineEnd, int lineNo) {
+    [AlwaysInline]
+    void PushLineSlice(nint sp, int lineStart, int lineEnd, int lineNo) {
         int ind = lineStart;
-        while (ind < lineEnd && (src[ind] & 255) == 32) { ind = ind + 1; }
+        while (ind < lineEnd && NativeMemory.ReadUnaligned<byte>(sp + (nint)ind) == 32) { ind = ind + 1; }
         if (ind == lineEnd) {
             lineIndents.Add(ind - lineStart);
-            lineTexts.Add("");
+            lineStarts.Add(ind);
+            lineLens.Add(0);
             lineNos.Add(lineNo);
             return;
         }
-        if ((src[ind] & 255) == 9) {
+        if (NativeMemory.ReadUnaligned<byte>(sp + (nint)ind) == 9) {
             int k = ind + 1;
             while (k < lineEnd) {
-                int c = src[k] & 255;
+                byte c = NativeMemory.ReadUnaligned<byte>(sp + (nint)k);
                 if (c != 32 && c != 9) {
                     throw new YamlException("tab indentation is not allowed (line "
                         + Convert.ToString(lineNo) + ")");
@@ -115,24 +135,31 @@ public class YamlParser {
             }
         }
         lineIndents.Add(ind - lineStart);
-        lineTexts.Add(src.Substring(ind, lineEnd - ind));
+        lineStarts.Add(ind);
+        lineLens.Add(lineEnd - ind);
         lineNos.Add(lineNo);
     }
 
     // 前导：指令行（%）、注释、空行，以及一个 --- 起始符（带内联
-    // 内容时回灌为普通行）。
+    // 内容时原地推进切片偏移，零串分配）。
     void SkipPrologue() {
         while (cur < lineCount) {
-            string t = lineTexts[cur];
-            if (t.Length == 0 || t[0] == 35 || t[0] == 37) {  // 空/#/%
+            int ls = lineStarts[cur];
+            int ll = lineLens[cur];
+            if (ll == 0) { cur = cur + 1; continue; }
+            int b0 = B(ls);
+            if (b0 == 35 || b0 == 37) {  // # / %
                 cur = cur + 1;
                 continue;
             }
-            if (t == "---") { cur = cur + 1; continue; }
-            if (t.Length >= 4 && t[0] == 45 && t[1] == 45 && t[2] == 45
-                && t[3] == 32) {  // "--- x"
+            if (ll == 3 && b0 == 45 && B(ls + 1) == 45 && B(ls + 2) == 45) {
+                cur = cur + 1;
+                continue;
+            }
+            if (ll >= 4 && b0 == 45 && B(ls + 1) == 45 && B(ls + 2) == 45 && B(ls + 3) == 32) {
                 lineIndents[cur] = lineIndents[cur] + 4;
-                lineTexts[cur] = t.Substring(4);
+                lineStarts[cur] = ls + 4;
+                lineLens[cur] = ll - 4;
                 continue;
             }
             break;
@@ -146,13 +173,14 @@ public class YamlParser {
         JsonValue? v = ParseBlock(0, 0);
         SkipIgnorable();
         if (cur < lineCount) {
-            string t = lineTexts[cur];
-            if (t == "---" || (t.Length >= 4 && t[0] == 45 && t[1] == 45
-                && t[2] == 45 && t[3] == 32)) {
+            int ls = lineStarts[cur];
+            int ll = lineLens[cur];
+            if ((ll == 3 && B(ls) == 45 && B(ls + 1) == 45 && B(ls + 2) == 45)
+                || (ll >= 4 && B(ls) == 45 && B(ls + 1) == 45 && B(ls + 2) == 45 && B(ls + 3) == 32)) {
                 throw new YamlException("multi-document input is not supported"
                     + " (line " + Convert.ToString(lineNos[cur]) + ")");
             }
-            if (t == "...") { return v; }
+            if (ll == 3 && B(ls) == 46 && B(ls + 1) == 46 && B(ls + 2) == 46) { return v; }
             throw new YamlException("unexpected content after document (line "
                 + Convert.ToString(lineNos[cur]) + ")");
         }
@@ -160,19 +188,24 @@ public class YamlParser {
     }
 
     // 跳过空行与纯注释行；`...` 文档结束符停在这里由调用方判。
+    [AlwaysInline]
     void SkipIgnorable() {
         while (cur < lineCount) {
-            string t = lineTexts[cur];
-            if (t.Length == 0 || t[0] == 35) { cur = cur + 1; }
+            int ll = lineLens[cur];
+            if (ll == 0 || B(lineStarts[cur]) == 35) { cur = cur + 1; }
             else { break; }
         }
     }
 
+    [AlwaysInline]
     bool AtDocMarker() {
         if (cur >= lineCount) { return true; }
-        string t = lineTexts[cur];
-        if (t.Length != 3) { return false; }
-        return t == "..." || t == "---";
+        int ll = lineLens[cur];
+        if (ll != 3) { return false; }
+        int ls = lineStarts[cur];
+        int b0 = B(ls);
+        return (b0 == 45 && B(ls + 1) == 45 && B(ls + 2) == 45)
+            || (b0 == 46 && B(ls + 1) == 46 && B(ls + 2) == 46);
     }
 
     // 块节点：序列、映射或裸标量节点（minIndent 是本节点内容允许的
@@ -189,11 +222,12 @@ public class YamlParser {
             throw new YamlException("block nesting too deep (line "
                 + Convert.ToString(lineNos[cur]) + ")");
         }
-        string t = lineTexts[cur];
-        if (t == "-" || (t.Length >= 2 && t[0] == 45 && t[1] == 32)) {
+        int ls = lineStarts[cur];
+        int ll = lineLens[cur];
+        if (IsSeqLineRaw(ls, ll)) {
             return ParseSeq(curInd, depth);
         }
-        if (FindKeyColon(t) >= 0) { return ParseMap(curInd, depth); }
+        if (FindKeyColonRaw(ls, ll) >= 0) { return ParseMap(curInd, depth); }
         return ParseBareNode(depth);
     }
 
@@ -220,43 +254,44 @@ public class YamlParser {
                 throw new YamlException("bad indentation in mapping (line "
                     + Convert.ToString(lineNos[cur]) + ")");
             }
-            string t = lineTexts[cur];
-            int ci = FindKeyColon(t);
+            int ls = lineStarts[cur];
+            int ll = lineLens[cur];
+            int le = ls + ll;
+            int ci = FindKeyColonRaw(ls, ll);
             if (ci < 0) {
                 throw new YamlException("expected 'key:' in mapping (line "
                     + Convert.ToString(lineNos[cur]) + ")");
             }
             int ke = ci;
-            while (ke > 0 && (t[ke - 1] & 255) == 32) { ke = ke - 1; }
+            while (ke > 0 && B(ls + ke - 1) == 32) { ke = ke - 1; }
             string key;
-            int kc0 = ke > 0 ? (t[0] & 255) : 0;
+            int kc0 = ke > 0 ? B(ls) : 0;
             if (ke >= 2 && (kc0 == 34 || kc0 == 39)) {
-                key = DecodeKey(t.Substring(0, ke));
+                key = DecodeKeyRaw(ls, ke);
             } else {
-                key = InternKey(t, ke);
+                key = InternKeyRaw(ls, ke);
             }
-            int vstart = ci + 1;
-            int tl = t.Length;
-            while (vstart < tl && (t[vstart] & 255) == 32) { vstart = vstart + 1; }
+            int vstart = ls + ci + 1;
+            while (vstart < le && B(vstart) == 32) { vstart = vstart + 1; }
             Advance();
             string anchor = "";
             JsonValue? val;
-            int vc0 = vstart < tl ? (t[vstart] & 255) : 0;
+            int vc0 = vstart < le ? B(vstart) : 0;
             if (vc0 == 38) {  // &anchor
                 int sp = vstart + 1;
-                while (sp < tl && (t[sp] & 255) != 32) { sp = sp + 1; }
-                anchor = t.Substring(vstart + 1, sp - (vstart + 1));
-                while (sp < tl && (t[sp] & 255) == 32) { sp = sp + 1; }
+                while (sp < le && B(sp) != 32) { sp = sp + 1; }
+                anchor = SliceStr(vstart + 1, sp - (vstart + 1));
+                while (sp < le && B(sp) == 32) { sp = sp + 1; }
                 vstart = sp;
-                vc0 = vstart < tl ? (t[vstart] & 255) : 0;
+                vc0 = vstart < le ? B(vstart) : 0;
             }
             int nodesBefore = logicalNodes;
-            if (vstart >= tl || vc0 == 35) {
+            if (vstart >= le || vc0 == 35) {
                 val = ParseBlock(indent + 1, depth + 1);
                 if (val == null) {
                     // 序列子节点允许与键同缩进（key:\n- a）。
                     if (!AtDocMarker() && cur < lineCount
-                        && lineIndents[cur] == indent && IsSeqLine(lineTexts[cur])) {
+                        && lineIndents[cur] == indent && IsSeqLineRaw(lineStarts[cur], lineLens[cur])) {
                         val = ParseSeq(indent, depth + 1);
                     } else {
                         CountNode(1);
@@ -265,20 +300,20 @@ public class YamlParser {
                 }
             } else if (vc0 == 124 || vc0 == 62) {
                 CountNode(1);
-                val = ReadBlockScalarSlice(t, vstart, tl, indent);  // | 或 >
+                val = ReadBlockScalarRaw(vstart, le, indent);  // | 或 >
             } else if (vc0 == 42) {  // *alias
-                val = ResolveAlias(t.Substring(vstart, tl - vstart));
+                val = ResolveAlias(SliceStr(vstart, le - vstart));
             } else if (vc0 == 91 || vc0 == 123) {  // [ 或 {
-                val = ParseJoinedFlow(t.Substring(vstart, tl - vstart), depth + 1);
+                val = ParseJoinedFlow(SliceStr(vstart, le - vstart), depth + 1);
             } else if (vc0 == 34) {
                 CountNode(1);
-                val = JsonValue.NewStr(DecodeDoubleQuotedSlice(t, vstart, tl));
+                val = JsonValue.NewStr(DecodeDoubleQuotedRaw(vstart, le));
             } else if (vc0 == 39) {
                 CountNode(1);
-                val = JsonValue.NewStr(DecodeSingleQuotedSlice(t, vstart, tl));
+                val = JsonValue.NewStr(DecodeSingleQuotedRaw(vstart, le));
             } else {
                 CountNode(1);
-                val = ParsePlainSlice(t, vstart, tl);
+                val = ParsePlainRaw(vstart, le);
             }
             if (anchor.Length > 0) {
                 anchors[anchor] = val;
@@ -312,9 +347,10 @@ public class YamlParser {
                 throw new YamlException("block nesting too deep (line "
                     + Convert.ToString(lineNos[cur]) + ")");
             }
-            string t = lineTexts[cur];
-            if (!IsSeqLine(t)) { break; }
-            if (t.Length == 1) {  // "-" 单独一行
+            int ls = lineStarts[cur];
+            int ll = lineLens[cur];
+            if (!IsSeqLineRaw(ls, ll)) { break; }
+            if (ll == 1) {  // "-" 单独一行
                 Advance();
                 JsonValue? child = ParseBlock(indent + 1, depth + 1);
                 if (child == null) { child = JsonValue.NewNull(); }
@@ -322,25 +358,24 @@ public class YamlParser {
                 continue;
             }
             int sp = 1;
-            int tl = t.Length;
-            while (sp < tl && (t[sp] & 255) == 32) { sp = sp + 1; }
-            string rest = sp < tl ? t.Substring(sp, tl - sp) : "";
+            while (sp < ll && B(ls + sp) == 32) { sp = sp + 1; }
             int contentCol = indent + sp;
-            if (rest.Length == 0) {
+            if (sp >= ll) {
                 // "- "（短横后仅空格）等价 "-" 单独成行：null 项。
-                // rest 为空串时取 rest[0] 会越界（运行时致命报告）。
                 Advance();
                 items.Add(JsonValue.NewNull());
                 continue;
             }
-            if (rest[0] == 124 || rest[0] == 62) {  // "- |" 块标量
+            int r0 = B(ls + sp);
+            if (r0 == 124 || r0 == 62) {  // "- |" 块标量
                 Advance();
-                items.Add(ReadBlockScalar(rest, indent));
+                items.Add(ReadBlockScalarRaw(ls + sp, ls + ll, indent));
                 continue;
             }
-            // 压缩形式：把剩余内容回灌为 contentCol 列的虚拟行。
+            // 压缩形式：原地推进切片偏移，把剩余内容回灌为 contentCol 列的虚拟行（零分配）。
             lineIndents[cur] = contentCol;
-            lineTexts[cur] = rest;
+            lineStarts[cur] = ls + sp;
+            lineLens[cur] = ll - sp;
             JsonValue? item = ParseBlock(contentCol, depth + 1);
             if (item == null) { item = JsonValue.NewNull(); }
             items.Add(item);
@@ -351,52 +386,53 @@ public class YamlParser {
     // ===== 裸标量节点（根/序列压缩项） =====
 
     JsonValue? ParseBareNode(int depth) {
-        string t = lineTexts[cur];
+        int ls = lineStarts[cur];
+        int ll = lineLens[cur];
+        int le = ls + ll;
         int indent = lineIndents[cur];
         Advance();
-        if (t.Length > 0 && (t[0] == 124 || t[0] == 62)) {
-            return ReadBlockScalar(t, indent - 1);
-        }
-        if (t.Length > 0 && t[0] == 42) { return ResolveAlias(t); }
-        if (t.Length > 0 && (t[0] == 91 || t[0] == 123)) {
-            return ParseJoinedFlow(t, depth);
-        }
-        if (t.Length > 0 && t[0] == 38) {  // &a 裸锚点
-            int sp = 1;
-            int tl = t.Length;
-            while (sp < tl && (t[sp] & 255) != 32) { sp = sp + 1; }
-            string anchor = t.Substring(1, sp - 1);
-            int nodesBefore = logicalNodes;
-            JsonValue? v;
-            if (sp >= tl) {
-                v = ParseBlock(indent + 1, depth + 1);
-                if (v == null) { CountNode(1); v = JsonValue.NewNull(); }
-            } else {
-                v = ScalarNode(t.Substring(sp + 1));
+        if (ll > 0) {
+            int b0 = B(ls);
+            if (b0 == 124 || b0 == 62) {
+                return ReadBlockScalarRaw(ls, le, indent - 1);
             }
-            anchors[anchor] = v;
-            int w = logicalNodes - nodesBefore;
-            anchorWeights[anchor] = w > 0 ? w : 1;
-            return v;
+            if (b0 == 42) { return ResolveAlias(SliceStr(ls, ll)); }
+            if (b0 == 91 || b0 == 123) {
+                return ParseJoinedFlow(SliceStr(ls, ll), depth);
+            }
+            if (b0 == 38) {  // &a 裸锚点
+                int sp = ls + 1;
+                while (sp < le && B(sp) != 32) { sp = sp + 1; }
+                string anchor = SliceStr(ls + 1, sp - (ls + 1));
+                int nodesBefore = logicalNodes;
+                JsonValue? v;
+                if (sp >= le) {
+                    v = ParseBlock(indent + 1, depth + 1);
+                    if (v == null) { CountNode(1); v = JsonValue.NewNull(); }
+                } else {
+                    v = ScalarNodeRaw(sp + 1, le);
+                }
+                anchors[anchor] = v;
+                int w = logicalNodes - nodesBefore;
+                anchorWeights[anchor] = w > 0 ? w : 1;
+                return v;
+            }
         }
-        return ScalarNode(t);
+        return ScalarNodeRaw(ls, le);
     }
 
     // ===== 标量节点 =====
 
-    // 值位置标量分派：双引/单引解码，plain 走类型推断。rest 已剥行
-    // 首空格，这里再容忍锚点后多敲的空格。
-    JsonValue ScalarNode(string rest) {
+    // 值位置标量分派：双引/单引解码，plain 走类型推断。
+    JsonValue ScalarNodeRaw(int start, int end) {
         CountNode(1);
-        int b = 0;
-        int n = rest.Length;
-        while (b < n && (rest[b] & 255) == 32) { b = b + 1; }
-        if (b >= n) { return JsonValue.NewNull(); }
-        string sub = b == 0 ? rest : rest.Substring(b);
-        int c = sub[0] & 255;
-        if (c == 34) { return JsonValue.NewStr(DecodeDoubleQuoted(sub)); }
-        if (c == 39) { return JsonValue.NewStr(DecodeSingleQuoted(sub)); }
-        return TypeScalar(StripComment(sub));
+        int b = start;
+        while (b < end && B(b) == 32) { b = b + 1; }
+        if (b >= end) { return JsonValue.NewNull(); }
+        int c = B(b);
+        if (c == 34) { return JsonValue.NewStr(DecodeDoubleQuotedRaw(b, end)); }
+        if (c == 39) { return JsonValue.NewStr(DecodeSingleQuotedRaw(b, end)); }
+        return ParsePlainRaw(b, end);
     }
 
     // ===== 锚点/别名 =====
@@ -422,45 +458,58 @@ public class YamlParser {
 
     // ===== 块标量（| 字面 / > 折叠，含 chomping 与显式缩进位） =====
 
-    // 短映射键直映缓存（64 槽，FNV-1a 32 + 逐字节验证），对象序列复用键串零分配。
-    string InternKey(string t, int klen) {
+    // 短映射键直映缓存（64 槽，FNV-1a 32 + 裸指针比对），对象序列复用键串零分配。
+    string InternKeyRaw(int start, int klen) {
         if (klen <= 0) { return ""; }
-        nint tp = (nint)t;
-        if (klen > 32) { return t.Substring(0, klen); }
+        nint kp = rawPtr + (nint)start;
+        if (klen > 32) { return StringBuilder.AllocStringFromPtr(kp, klen); }
         if (keyCache == null) { keyCache = new string[64]; }
-        Span<byte> tb = new Span<byte>(tp, klen);
         uint h = 2166136261U;
         for (int i = 0; i < klen; i = i + 1) {
-            h = (h ^ (uint)(tb[i] & 255)) * 16777619U;
+            h = (h ^ (uint)NativeMemory.ReadUnaligned<byte>(kp + (nint)i)) * 16777619U;
         }
         int slot = (int)(h & 63U);
         string cached = keyCache[slot];
         if (cached != null && cached.Length == klen) {
-            Span<byte> cb = new Span<byte>((nint)cached, klen);
+            nint cp = (nint)cached;
+            int i = 0;
             bool eq = true;
-            for (int i = 0; i < klen; i = i + 1) {
-                if (tb[i] != cb[i]) { eq = false; break; }
+            while (i + 8 <= klen) {
+                if (NativeMemory.ReadUnaligned<long>(kp + (nint)i) != NativeMemory.ReadUnaligned<long>(cp + (nint)i)) {
+                    eq = false;
+                    break;
+                }
+                i = i + 8;
+            }
+            if (eq) {
+                while (i < klen) {
+                    if (NativeMemory.ReadUnaligned<byte>(kp + (nint)i) != NativeMemory.ReadUnaligned<byte>(cp + (nint)i)) {
+                        eq = false;
+                        break;
+                    }
+                    i = i + 1;
+                }
             }
             if (eq) { return cached; }
         }
-        string fresh = t.Substring(0, klen);
+        string fresh = StringBuilder.AllocStringFromPtr(kp, klen);
         keyCache[slot] = fresh;
         return fresh;
     }
 
-    // 直接在行切片 [start, end) 上去行尾注释并解析 plain 标量（整数/布尔/null 零中间串分配）。
-    JsonValue ParsePlainSlice(string t, int start, int end) {
+    // 直接在 rawSrc 切片 [start, end) 上去行尾注释并解析 plain 标量（整数/布尔/null 零中间串分配）。
+    JsonValue ParsePlainRaw(int start, int end) {
         int n = end - start;
         if (n <= 0) { return JsonValue.NewNull(); }
         // 剥除 " #" 行内注释
         if (n >= 2) {
             int pos = start + 1;
             while (pos < end) {
-                int hit = Buffer.IndexOf(t, pos, end - pos, (byte)35);
+                int hit = Buffer.IndexOf(rawSrc, pos, end - pos, (byte)35);
                 if (hit < 0) { break; }
-                if ((t[hit - 1] & 255) == 32) {
+                if (B(hit - 1) == 32) {
                     int e = hit;
-                    while (e > start && (t[e - 1] & 255) == 32) { e = e - 1; }
+                    while (e > start && B(e - 1) == 32) { e = e - 1; }
                     end = e;
                     n = end - start;
                     break;
@@ -469,26 +518,26 @@ public class YamlParser {
             }
         }
         if (n <= 0) { return JsonValue.NewNull(); }
-        int c0 = t[start] & 255;
+        int c0 = B(start);
         // 高频无转义普通字符串直接切片返回，跳过 18 次关键字与数字探测。
         if (c0 != 126 && c0 != 110 && c0 != 78 && c0 != 116 && c0 != 84
             && c0 != 102 && c0 != 70 && c0 != 46 && c0 != 43 && c0 != 45
             && (c0 < 48 || c0 > 57)) {
-            return JsonValue.NewStr(t.Substring(start, n));
+            return JsonValue.NewStr(SliceStr(start, n));
         }
         // 快路径：常见小写 null / true / false / ~ 零串分配
         if (n == 1 && c0 == 126) { return JsonValue.NewNull(); }
-        if (n == 4 && c0 == 110 && (t[start + 1] & 255) == 117
-            && (t[start + 2] & 255) == 108 && (t[start + 3] & 255) == 108) {
+        if (n == 4 && c0 == 110 && B(start + 1) == 117
+            && B(start + 2) == 108 && B(start + 3) == 108) {
             return JsonValue.NewNull();
         }
-        if (n == 4 && c0 == 116 && (t[start + 1] & 255) == 114
-            && (t[start + 2] & 255) == 117 && (t[start + 3] & 255) == 101) {
+        if (n == 4 && c0 == 116 && B(start + 1) == 114
+            && B(start + 2) == 117 && B(start + 3) == 101) {
             return JsonValue.NewBool(true);
         }
-        if (n == 5 && c0 == 102 && (t[start + 1] & 255) == 97
-            && (t[start + 2] & 255) == 108 && (t[start + 3] & 255) == 115
-            && (t[start + 4] & 255) == 101) {
+        if (n == 5 && c0 == 102 && B(start + 1) == 97
+            && B(start + 2) == 108 && B(start + 3) == 115
+            && B(start + 4) == 101) {
             return JsonValue.NewBool(false);
         }
         // 快路径：整数（十进制/0x/0o）直接原地累加，零串分配
@@ -499,37 +548,37 @@ public class YamlParser {
                 long v = 0;
                 bool overflow = false;
                 bool isInt = true;
-                if (end > i + 2 && (t[i] & 255) == 48 && (t[i + 1] & 255) == 120) {
+                if (end > i + 2 && B(i) == 48 && B(i + 1) == 120) {
                     int k = i + 2;
                     while (k < end) {
-                        int d = HexDigit(t[k] & 255);
+                        int d = HexDigit(B(k));
                         if (d < 0) { isInt = false; break; }
                         if (v > 576460752303423487L) { overflow = true; }
                         v = (v << 4) + d;
                         k = k + 1;
                     }
                     if (isInt) {
-                        if (overflow) { return JsonValue.NewStr(t.Substring(start, n)); }
+                        if (overflow) { return JsonValue.NewStr(SliceStr(start, n)); }
                         return JsonValue.NewInt(neg ? (0 - v) : v);
                     }
-                } else if (end > i + 2 && (t[i] & 255) == 48 && (t[i + 1] & 255) == 111) {
+                } else if (end > i + 2 && B(i) == 48 && B(i + 1) == 111) {
                     int k = i + 2;
                     while (k < end) {
-                        int c = t[k] & 255;
+                        int c = B(k);
                         if (c < 48 || c > 55) { isInt = false; break; }
                         if (v > 1152921504606846975L) { overflow = true; }
                         v = (v << 3) + (c - 48);
                         k = k + 1;
                     }
                     if (isInt) {
-                        if (overflow) { return JsonValue.NewStr(t.Substring(start, n)); }
+                        if (overflow) { return JsonValue.NewStr(SliceStr(start, n)); }
                         return JsonValue.NewInt(neg ? (0 - v) : v);
                     }
                 } else {
                     int k = i;
                     bool isMinLong = false;
                     while (k < end) {
-                        int c = t[k] & 255;
+                        int c = B(k);
                         if (c < 48 || c > 57) { isInt = false; break; }
                         int d = c - 48;
                         if (isMinLong) {
@@ -550,28 +599,24 @@ public class YamlParser {
                         k = k + 1;
                     }
                     if (isInt) {
-                        if (overflow) { return JsonValue.NewStr(t.Substring(start, n)); }
+                        if (overflow) { return JsonValue.NewStr(SliceStr(start, n)); }
                         if (isMinLong) { return JsonValue.NewInt(-9223372036854775807L - 1L); }
                         return JsonValue.NewInt(neg ? (0L - v) : v);
                     }
                 }
             }
         }
-        return TypeScalar(t.Substring(start, n));
+        return TypeScalar(SliceStr(start, n));
     }
 
-    // 块标量切片入口（免分配 header 子串）。
-    JsonValue ReadBlockScalar(string header, int parentIndent) {
-        return ReadBlockScalarSlice(header, 0, header.Length, parentIndent);
-    }
-
-    JsonValue ReadBlockScalarSlice(string header, int hStart, int hEnd, int parentIndent) {
-        int style = header[hStart] & 255;  // 124=| 62=>
+    // 块标量裸指针切片入口（零逐行子串分配，StringView 直写单一 StringBuilder）。
+    JsonValue ReadBlockScalarRaw(int hStart, int hEnd, int parentIndent) {
+        int style = B(hStart);  // 124=| 62=>
         int chomp = 0;  // 0 clip -1 strip 1 keep
         int explicitInd = 0;
         int hi = hStart + 1;
         while (hi < hEnd) {
-            int c = header[hi] & 255;
+            int c = B(hi);
             if (c == 45) { chomp = -1; }
             else if (c == 43) { chomp = 1; }
             else if (c >= 49 && c <= 57) { explicitInd = c - 48; }
@@ -583,7 +628,6 @@ public class YamlParser {
             }
             hi = hi + 1;
         }
-        // 单遍流式写入单一 StringBuilder：零 List<string> 与零逐行缩进 StringBuilder 分配。
         StringBuilder body = new StringBuilder(64);
         int blockIndent = 0;
         int trailingBlanks = 0;
@@ -591,9 +635,10 @@ public class YamlParser {
         if (explicitInd > 0) { blockIndent = parentIndent + explicitInd; }
         nint spacePtr = (nint)YamlParser.SpacePool;
         while (cur < lineCount) {
-            string raw = lineTexts[cur];
+            int ls = lineStarts[cur];
+            int ll = lineLens[cur];
             int ind = lineIndents[cur];
-            if (raw.Length == 0) {
+            if (ll == 0) {
                 trailingBlanks = trailingBlanks + 1;
                 cur = cur + 1;
                 continue;
@@ -630,7 +675,7 @@ public class YamlParser {
                 }
                 if (rem > 0) { body.Append(new StringView(spacePtr, rem)); }
             }
-            body.Append(raw);
+            body.Append(new StringView(rawPtr + (nint)ls, ll));
             cur = cur + 1;
         }
         if (chomp == 0) {  // clip
@@ -682,10 +727,11 @@ public class YamlParser {
                 throw new YamlException("unterminated flow collection (line "
                     + Convert.ToString(lastLineNo) + ")");
             }
-            string t = lineTexts[cur];
+            int ls = lineStarts[cur];
+            int ll = lineLens[cur];
             cur = cur + 1;
-            if (t.Length == 0) { continue; }
-            string part = YamlParser.StripFlowComment(t, quote);
+            if (ll == 0) { continue; }
+            string part = YamlParser.StripFlowComment(SliceStr(ls, ll), quote);
             acc.Append(" ");
             acc.Append(part);
             depth = BracketDepthFrom(part, depth, ref quote);
@@ -830,7 +876,7 @@ public class YamlParser {
             int n = s.Length;
             nint sp = (nint)s;
             while (at < n) {
-                int ch = s[at] & 255;
+                int ch = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)at);
                 if (ch == 92) {
                     if (sb == null) { sb = new StringBuilder(); }
                     if (at > chunkStart) { sb.Append(new StringView(sp + (nint)chunkStart, at - chunkStart)); }
@@ -841,7 +887,7 @@ public class YamlParser {
                 }
                 if (ch == 34) {
                     if (sb == null) {
-                        string direct = s.Substring(chunkStart, at - chunkStart);
+                        string direct = StringBuilder.AllocStringFromPtr(sp + (nint)chunkStart, at - chunkStart);
                         at = at + 1;
                         return JsonValue.NewStr(direct);
                     }
@@ -861,9 +907,9 @@ public class YamlParser {
             int n = s.Length;
             nint sp = (nint)s;
             while (at < n) {
-                int ch = s[at] & 255;
+                int ch = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)at);
                 if (ch == 39) {
-                    if (at + 1 < n && (s[at + 1] & 255) == 39) {
+                    if (at + 1 < n && NativeMemory.ReadUnaligned<byte>(sp + (nint)(at + 1)) == 39) {
                         if (sb == null) { sb = new StringBuilder(); }
                         if (at > chunkStart) { sb.Append(new StringView(sp + (nint)chunkStart, at - chunkStart)); }
                         sb.Append("'");
@@ -872,7 +918,7 @@ public class YamlParser {
                         continue;
                     }
                     if (sb == null) {
-                        string direct = s.Substring(chunkStart, at - chunkStart);
+                        string direct = StringBuilder.AllocStringFromPtr(sp + (nint)chunkStart, at - chunkStart);
                         at = at + 1;
                         return JsonValue.NewStr(direct);
                     }
@@ -887,40 +933,43 @@ public class YamlParser {
         }
         int start = at;
         int m = s.Length;
+        nint sp2 = (nint)s;
         while (at < m) {
-            int ch = s[at] & 255;
+            int ch = (int)NativeMemory.ReadUnaligned<byte>(sp2 + (nint)at);
             if (ch == 44 || ch == 93 || ch == 125) { break; }
             if (ch == 58) {
-                if (at + 1 >= m || (s[at + 1] & 255) == 32) { break; }
+                if (at + 1 >= m || NativeMemory.ReadUnaligned<byte>(sp2 + (nint)(at + 1)) == 32) { break; }
             }
             at = at + 1;
         }
         int e = at;
-        while (e > start && (s[e - 1] & 255) == 32) { e = e - 1; }
-        return TypeScalar(s.Substring(start, e - start));
+        while (e > start && NativeMemory.ReadUnaligned<byte>(sp2 + (nint)(e - 1)) == 32) { e = e - 1; }
+        return TypeScalar(StringBuilder.AllocStringFromPtr(sp2 + (nint)start, e - start));
     }
 
     void SkipFlowSpace(string s, ref int at) {
         int n = s.Length;
-        while (at < n && (s[at] & 255) == 32) { at = at + 1; }
+        nint sp = (nint)s;
+        while (at < n && NativeMemory.ReadUnaligned<byte>(sp + (nint)at) == 32) { at = at + 1; }
     }
 
     // ===== 键与标量杂项 =====
 
-    // 找到 key 的冒号（引号外 + 后随空格/行尾）；没有返回 -1。
-    int FindKeyColon(string t) {
+    // 找到 key 的冒号（引号外 + 后随空格/行尾）；返回相对于 start 的偏移，没有返回 -1。
+    [AlwaysInline]
+    int FindKeyColonRaw(int start, int n) {
         int i = 0;
-        int n = t.Length;
         int quote = 0;
+        nint baseP = rawPtr + (nint)start;
         while (i < n) {
-            int c = t[i] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(baseP + (nint)i);
             if (quote != 0) {
                 if (quote == 34 && c == 92) { i = i + 1; }
                 else if (c == quote) { quote = 0; }
             } else if (c == 34 || c == 39) { quote = c; }
             else if (c == 58) {
-                if (i + 1 >= n || (t[i + 1] & 255) == 32) { return i; }
-            } else if (c == 35 && i > 0 && (t[i - 1] & 255) == 32) {
+                if (i + 1 >= n || NativeMemory.ReadUnaligned<byte>(baseP + (nint)(i + 1)) == 32) { return i; }
+            } else if (c == 35 && i > 0 && NativeMemory.ReadUnaligned<byte>(baseP + (nint)(i - 1)) == 32) {
                 return -1;  // 注释起，无键
             }
             i = i + 1;
@@ -929,27 +978,22 @@ public class YamlParser {
     }
 
     // 键文本：引号串解码，plain 去尾空格。
-    string DecodeKey(string part) {
-        string t = part;
-        int e = t.Length;
-        while (e > 0 && (t[e - 1] & 255) == 32) { e = e - 1; }
-        if (e < t.Length) { t = t.Substring(0, e); }
-        if (t.Length >= 2 && t[0] == 34) {
-            return DecodeDoubleQuoted(t);
+    string DecodeKeyRaw(int start, int len) {
+        int e = len;
+        while (e > 0 && B(start + e - 1) == 32) { e = e - 1; }
+        if (e >= 2 && B(start) == 34) {
+            return DecodeDoubleQuotedRaw(start, start + e);
         }
-        if (t.Length >= 2 && t[0] == 39) {
-            return DecodeSingleQuoted(t);
+        if (e >= 2 && B(start) == 39) {
+            return DecodeSingleQuotedRaw(start, start + e);
         }
-        return t;
+        return SliceStr(start, e);
     }
 
-    bool IsCommentOnly(string rest) {
-        return rest.Length > 0 && rest[0] == 35;
-    }
-
-    bool IsSeqLine(string t) {
-        if (t.Length == 1 && t[0] == 45) { return true; }
-        return t.Length >= 2 && t[0] == 45 && t[1] == 32;
+    [AlwaysInline]
+    bool IsSeqLineRaw(int start, int len) {
+        if (len == 1 && B(start) == 45) { return true; }
+        return len >= 2 && B(start) == 45 && B(start + 1) == 32;
     }
 
     // plain 标量去 ` #` 注释（memchr 直跳 `#`，无 `#` 零扫描开销）。
@@ -970,20 +1014,16 @@ public class YamlParser {
         return s;
     }
 
-    // 双引标量（整段含首尾引号）解码（无转义快路径零 StringBuilder，转义段走 StringView）。
-    string DecodeDoubleQuoted(string t) {
-        return DecodeDoubleQuotedSlice(t, 0, t.Length);
-    }
-
-    string DecodeDoubleQuotedSlice(string t, int sliceStart, int sliceEnd) {
+    // 双引标量（rawSrc 切片 [sliceStart, sliceEnd) 含首尾引号）解码（无转义快路径零 StringBuilder）。
+    string DecodeDoubleQuotedRaw(int sliceStart, int sliceEnd) {
         StringBuilder? sb = null;
         int at = sliceStart + 1;
         int start = at;
-        nint tp = (nint)t;
+        nint tp = rawPtr;
         while (at < sliceEnd) {
-            int ch = t[at] & 255;
+            int ch = (int)NativeMemory.ReadUnaligned<byte>(tp + (nint)at);
             if (ch == 34) {
-                if (sb == null) { return t.Substring(start, at - start); }
+                if (sb == null) { return StringBuilder.AllocStringFromPtr(tp + (nint)start, at - start); }
                 if (at > start) { sb.Append(new StringView(tp + (nint)start, at - start)); }
                 return sb.ToString();
             }
@@ -991,7 +1031,7 @@ public class YamlParser {
                 if (sb == null) { sb = new StringBuilder(sliceEnd - sliceStart); }
                 if (at > start) { sb.Append(new StringView(tp + (nint)start, at - start)); }
                 at = at + 1;
-                ReadEscape(t, ref at, sb);
+                ReadEscape(rawSrc, ref at, sb);
                 start = at;
                 continue;
             }
@@ -1001,20 +1041,16 @@ public class YamlParser {
             + Convert.ToString(lastLineNo) + ")");
     }
 
-    // 单引标量（整段含首尾引号）解码：'' → '（无转义快路径零 StringBuilder，转义段走 StringView）。
-    string DecodeSingleQuoted(string t) {
-        return DecodeSingleQuotedSlice(t, 0, t.Length);
-    }
-
-    string DecodeSingleQuotedSlice(string t, int sliceStart, int sliceEnd) {
+    // 单引标量（rawSrc 切片 [sliceStart, sliceEnd) 含首尾引号）解码：'' → '（无转义快路径零 StringBuilder）。
+    string DecodeSingleQuotedRaw(int sliceStart, int sliceEnd) {
         StringBuilder? sb = null;
         int at = sliceStart + 1;
         int start = at;
-        nint tp = (nint)t;
+        nint tp = rawPtr;
         while (at < sliceEnd) {
-            int ch = t[at] & 255;
+            int ch = (int)NativeMemory.ReadUnaligned<byte>(tp + (nint)at);
             if (ch == 39) {
-                if (at + 1 < sliceEnd && (t[at + 1] & 255) == 39) {
+                if (at + 1 < sliceEnd && NativeMemory.ReadUnaligned<byte>(tp + (nint)(at + 1)) == 39) {
                     if (sb == null) { sb = new StringBuilder(sliceEnd - sliceStart); }
                     if (at > start) { sb.Append(new StringView(tp + (nint)start, at - start)); }
                     sb.Append("'");
@@ -1022,7 +1058,7 @@ public class YamlParser {
                     start = at;
                     continue;
                 }
-                if (sb == null) { return t.Substring(start, at - start); }
+                if (sb == null) { return StringBuilder.AllocStringFromPtr(tp + (nint)start, at - start); }
                 if (at > start) { sb.Append(new StringView(tp + (nint)start, at - start)); }
                 return sb.ToString();
             }

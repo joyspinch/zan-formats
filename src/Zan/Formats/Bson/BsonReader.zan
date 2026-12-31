@@ -560,4 +560,150 @@ public class BsonReader {
     public static string DecodedText(byte[] b) {
         return Encoding.GetString(b, 0, b.Length);
     }
+
+    // ===== 零 DOM 流式读取 API（无 JsonValue 装箱与 Dict/List 分配） =====
+
+    [AlwaysInline]
+    public int Position() { return pos; }
+
+    [AlwaysInline]
+    public int Remaining() { return len - pos; }
+
+    // 读取文档/数组头部 4 字节总长，返回 bodyEnd（文档结束偏移）。
+    [AlwaysInline]
+    public int BeginDocument() {
+        int lenAt = pos;
+        int total = S32LE();
+        if (total < 5 || total > 536870912 || total > len - lenAt) {
+            throw new BsonException("invalid document length " + Convert.ToString(total)
+                + " at byte " + Convert.ToString(lenAt));
+        }
+        return lenAt + total;
+    }
+
+    // 读取下一个文档元素头：返回 BSON 类型码（0 表示文档结束并校验 pos == bodyEnd），
+    // 非零时通过 name 返回字段名（走 64 槽 FNV 驻留缓存）。
+    [AlwaysInline]
+    public int ReadElementHeader(int bodyEnd, out string name) {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int t = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if (t == 0) {
+            if (pos != bodyEnd) {
+                throw new BsonException("document length mismatch at byte " + Convert.ToString(pos));
+            }
+            name = "";
+            return 0;
+        }
+        name = InternCStr(bufPtr, bodyEnd);
+        return t;
+    }
+
+    // 读取下一个数组元素类型并快速跳过索引键（"0","1",...），0 表示数组结束。
+    [AlwaysInline]
+    public int ReadArrayElementType(int bodyEnd) {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int t = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if (t == 0) {
+            if (pos != bodyEnd) {
+                throw new BsonException("array length mismatch at byte " + Convert.ToString(pos));
+            }
+            return 0;
+        }
+        int limit = bodyEnd < len ? bodyEnd : len;
+        int kp = pos;
+        if (kp + 1 < limit && NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)kp) != 0 && NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)(kp + 1)) == 0) {
+            pos = kp + 2;
+        } else if (kp + 2 < limit && NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)kp) != 0 && NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)(kp + 1)) != 0 && NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)(kp + 2)) == 0) {
+            pos = kp + 3;
+        } else {
+            SkipCStr(bufPtr, bodyEnd);
+        }
+        return t;
+    }
+
+    [AlwaysInline]
+    public int ReadInt32() { return S32LE(); }
+
+    [AlwaysInline]
+    public long ReadInt64() { return U64LE(); }
+
+    [AlwaysInline]
+    public double ReadDouble() { return BitsDouble(U64LE()); }
+
+    [AlwaysInline]
+    public bool ReadBool() {
+        int bv = U8();
+        if (bv != 0 && bv != 1) {
+            throw new BsonException("invalid boolean byte at " + Convert.ToString(pos - 1));
+        }
+        return bv != 0;
+    }
+
+    public byte[] ReadBinary() {
+        int n = S32LE();
+        if (n < 0 || n > 536870912) {
+            throw new BsonException("binary length out of bounds at byte " + Convert.ToString(pos));
+        }
+        int subtype = U8();
+        if (subtype == 2) {
+            if (n < 4 || S32LE() != n - 4) {
+                throw new BsonException("binary subtype 0x02 embedded length mismatch");
+            }
+            return Take(n - 4);
+        }
+        return Take(n);
+    }
+
+    // O(1) 零分配跳过当前 BSON 元素载荷（含嵌套文档/数组直接按长度头跳步）。
+    public void SkipElement(int t) {
+        switch (t) {
+            case 1: case 9: case 17: case 18:
+                if (8 > len - pos) { ThrowTruncatedNeed(8); }
+                pos = pos + 8;
+                return;
+            case 2: case 13: case 14: {
+                int n = S32LE();
+                if (n < 1 || n > len - pos) { ThrowTruncated(); }
+                pos = pos + n;
+                return;
+            }
+            case 3: case 4: {
+                int lenAt = pos;
+                int total = S32LE();
+                if (total < 5 || total > len - lenAt) { ThrowTruncated(); }
+                pos = lenAt + total;
+                return;
+            }
+            case 5: {
+                int n = S32LE();
+                if (n < 0 || n + 1 > len - pos) { ThrowTruncated(); }
+                pos = pos + 1 + n;
+                return;
+            }
+            case 6: case 10: case 127: case 255:
+                return;
+            case 7:
+                if (12 > len - pos) { ThrowTruncatedNeed(12); }
+                pos = pos + 12;
+                return;
+            case 8:
+                if (1 > len - pos) { ThrowTruncatedNeed(1); }
+                pos = pos + 1;
+                return;
+            case 16:
+                if (4 > len - pos) { ThrowTruncatedNeed(4); }
+                pos = pos + 4;
+                return;
+            case 19:
+                if (16 > len - pos) { ThrowTruncatedNeed(16); }
+                pos = pos + 16;
+                return;
+            default:
+                throw new BsonException("cannot skip unsupported BSON type 0x" + HexByte(t));
+        }
+    }
 }

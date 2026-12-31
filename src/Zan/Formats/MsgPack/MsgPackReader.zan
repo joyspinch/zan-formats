@@ -676,4 +676,221 @@ public class MsgPackReader {
     private static string DecodedText(byte[] b) {
         return Encoding.GetString(b, 0, b.Length);
     }
+
+    // ===== 零 DOM 流式读取 API（无 JsonValue 装箱与 Dict/List 分配） =====
+
+    [AlwaysInline]
+    public int Position() { return pos; }
+
+    [AlwaysInline]
+    public int Remaining() { return len - pos; }
+
+    [AlwaysInline]
+    public bool IsEof() { return pos >= len; }
+
+    [AlwaysInline]
+    public int PeekTag() {
+        int p = pos;
+        if (p >= len) { return -1; }
+        return NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+    }
+
+    [AlwaysInline]
+    public bool TryReadNil() {
+        int p = pos;
+        if (p < len && (NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255) == 192) {
+            pos = p + 1;
+            return true;
+        }
+        return false;
+    }
+
+    [AlwaysInline]
+    public bool ReadBool() {
+        int b = U8();
+        if (b == 194) { return false; }
+        if (b == 195) { return true; }
+        throw new MsgPackException("expected bool at byte " + Convert.ToString(pos - 1));
+    }
+
+    [AlwaysInline]
+    public long ReadInt64() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int b = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if (b < 128) { return (long)b; }
+        if (b >= 224) { return (long)(b - 256); }
+        return ReadInt64Slow(b);
+    }
+
+    [NoInline]
+    private long ReadInt64Slow(int b) {
+        switch (b) {
+            case 204: return (long)U8();
+            case 205: return (long)U16BE();
+            case 206: return U32BE();
+            case 207: return U64BE();
+            case 208: return (long)S8();
+            case 209: return (long)S16();
+            case 210: return (long)(int)U32BE();
+            case 211: return U64BE();
+            default:
+                throw new MsgPackException("expected integer at byte " + Convert.ToString(pos - 1));
+        }
+    }
+
+    [AlwaysInline]
+    public double ReadDouble() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int b = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if (b == 203) { return BitsDouble(U64BE()); }
+        if (b == 202) { return BitsSingle((int)U32BE()); }
+        if (b < 128) { return (double)b; }
+        if (b >= 224) { return (double)(b - 256); }
+        return (double)ReadInt64Slow(b);
+    }
+
+    [AlwaysInline]
+    public string ReadString() {
+        int p = pos;
+        if (p >= len) { ThrowTruncated(); }
+        int b = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
+        pos = p + 1;
+        if (b >= 160 && b <= 191) { return TakeString(b & 31); }
+        if (b == 217) { return TakeString(U8()); }
+        if (b == 218) { return TakeString(U16BE()); }
+        if (b == 219) {
+            long nL = U32BE();
+            if (nL < 0 || nL > 536870912) {
+                throw new MsgPackException("str length out of bounds at byte " + Convert.ToString(pos));
+            }
+            return TakeString((int)nL);
+        }
+        if (b >= 196 && b <= 198) {
+            long nL = b == 196 ? (long)U8() : (b == 197 ? (long)U16BE() : U32BE());
+            if (nL < 0 || nL > 536870912) {
+                throw new MsgPackException("bin length out of bounds at byte " + Convert.ToString(pos));
+            }
+            return TakeString((int)nL);
+        }
+        throw new MsgPackException("expected string at byte " + Convert.ToString(pos - 1));
+    }
+
+    [AlwaysInline]
+    public string ReadMapKey() {
+        return ReadMapKey(0);
+    }
+
+    public byte[] ReadBytes() {
+        int b = U8();
+        long nL;
+        if (b == 196) { nL = (long)U8(); }
+        else if (b == 197) { nL = (long)U16BE(); }
+        else if (b == 198) { nL = U32BE(); }
+        else if (b >= 160 && b <= 191) { nL = (long)(b & 31); }
+        else if (b == 217) { nL = (long)U8(); }
+        else if (b == 218) { nL = (long)U16BE(); }
+        else if (b == 219) { nL = U32BE(); }
+        else { throw new MsgPackException("expected bin/str at byte " + Convert.ToString(pos - 1)); }
+        if (nL < 0 || nL > 536870912) {
+            throw new MsgPackException("bytes length out of bounds at byte " + Convert.ToString(pos));
+        }
+        return Take((int)nL);
+    }
+
+    [AlwaysInline]
+    public int ReadArrayHeader() {
+        int b = U8();
+        if (b >= 144 && b <= 159) { return b & 15; }
+        if (b == 220) { return U16BE(); }
+        if (b == 221) {
+            long nL = U32BE();
+            if (nL < 0 || nL > 1000000) {
+                throw new MsgPackException("array length out of bounds: " + Convert.ToString(nL));
+            }
+            return (int)nL;
+        }
+        throw new MsgPackException("expected array header at byte " + Convert.ToString(pos - 1));
+    }
+
+    [AlwaysInline]
+    public int ReadMapHeader() {
+        int b = U8();
+        if (b >= 128 && b <= 143) { return b & 15; }
+        if (b == 222) { return U16BE(); }
+        if (b == 223) {
+            long nL = U32BE();
+            if (nL < 0 || nL > 1000000) {
+                throw new MsgPackException("map size out of bounds: " + Convert.ToString(nL));
+            }
+            return (int)nL;
+        }
+        throw new MsgPackException("expected map header at byte " + Convert.ToString(pos - 1));
+    }
+
+    public void SkipValue() {
+        SkipValueDepth(0);
+    }
+
+    private void SkipValueDepth(int depth) {
+        if (depth > 512) { ThrowNestingTooDeep(); }
+        int b = U8();
+        if (b < 128 || b >= 224 || b == 192 || b == 194 || b == 195) { return; }
+        if (b >= 160 && b <= 191) { int n = b & 31; if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); } pos = pos + n; return; }
+        if (b >= 144 && b <= 159) {
+            int n = b & 15;
+            for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); }
+            return;
+        }
+        if (b >= 128 && b <= 143) {
+            int n = b & 15;
+            for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); SkipValueDepth(depth + 1); }
+            return;
+        }
+        switch (b) {
+            case 204: case 208: if (1 > len - pos) { ThrowTruncatedNeed(1); } pos = pos + 1; return;
+            case 205: case 209: if (2 > len - pos) { ThrowTruncatedNeed(2); } pos = pos + 2; return;
+            case 202: case 206: case 210: if (4 > len - pos) { ThrowTruncatedNeed(4); } pos = pos + 4; return;
+            case 203: case 207: case 211: if (8 > len - pos) { ThrowTruncatedNeed(8); } pos = pos + 8; return;
+            case 196: case 217: { int n = U8(); if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); } pos = pos + n; return; }
+            case 197: case 218: { int n = U16BE(); if ((uint)n > (uint)(len - pos)) { ThrowTruncatedNeed(n); } pos = pos + n; return; }
+            case 198: case 219: {
+                long nL = U32BE();
+                if (nL < 0 || nL > 536870912 || nL > (long)(len - pos)) { ThrowTruncated(); }
+                pos = pos + (int)nL;
+                return;
+            }
+            case 220: { int n = U16BE(); for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); } return; }
+            case 221: {
+                long nL = U32BE();
+                if (nL < 0 || nL > 1000000) { throw new MsgPackException("array length out of bounds"); }
+                for (int i = 0; i < (int)nL; i = i + 1) { SkipValueDepth(depth + 1); }
+                return;
+            }
+            case 222: { int n = U16BE(); for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); SkipValueDepth(depth + 1); } return; }
+            case 223: {
+                long nL = U32BE();
+                if (nL < 0 || nL > 1000000) { throw new MsgPackException("map size out of bounds"); }
+                for (int i = 0; i < (int)nL; i = i + 1) { SkipValueDepth(depth + 1); SkipValueDepth(depth + 1); }
+                return;
+            }
+            case 199: case 200: case 201: {
+                long nL = b == 199 ? (long)U8() : (b == 200 ? (long)U16BE() : U32BE());
+                if (nL < 0 || nL > 536870912 || nL + 1L > (long)(len - pos)) { ThrowTruncated(); }
+                pos = pos + 1 + (int)nL;
+                return;
+            }
+            case 212: case 213: case 214: case 215: case 216: {
+                int n = (1 << (b - 212)) + 1;
+                if (n > len - pos) { ThrowTruncatedNeed(n); }
+                pos = pos + n;
+                return;
+            }
+            default:
+                throw new MsgPackException("cannot skip code at byte " + Convert.ToString(pos - 1));
+        }
+    }
 }

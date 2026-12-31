@@ -8,6 +8,7 @@ namespace Zan.Formats.Protobuf;
 // wire format——字段与消息模式的对应关系由调用方维护。
 public class ProtoReader {
     byte[] buf;
+    nint bufPtr;
     int pos;
     int len;
     int curField;
@@ -17,6 +18,7 @@ public class ProtoReader {
     public ProtoReader(byte[] data) {
         if (data == null) { throw new ProtoException("null input buffer"); }
         buf = data;
+        bufPtr = data.Length > 0 ? (nint)data : (nint)0;
         pos = 0;
         len = data.Length;
         curField = 0;
@@ -29,6 +31,7 @@ public class ProtoReader {
             throw new ProtoException("invalid slice range");
         }
         buf = data;
+        bufPtr = data.Length > 0 ? (nint)data : (nint)0;
         pos = offset;
         len = offset + count;
         curField = 0;
@@ -79,7 +82,7 @@ public class ProtoReader {
     public bool Next() {
         int p = pos;
         if (p >= len) { return false; }
-        int b0 = NativeMemory.ReadUnaligned<byte>((nint)buf + (nint)p) & 255;
+        int b0 = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
         if (b0 < 128) {
             int f = b0 >> 3;
             pos = p + 1;
@@ -128,7 +131,7 @@ public class ProtoReader {
         int p = pos;
         int l = len;
         if (p < l) {
-            nint ptr = (nint)buf + (nint)p;
+            nint ptr = bufPtr + (nint)p;
             int b0 = NativeMemory.ReadUnaligned<byte>(ptr) & 255;
             if (b0 < 128) {
                 pos = p + 1;
@@ -149,7 +152,7 @@ public class ProtoReader {
     private long ReadVarintSlow() {
         long result = 0;
         int shift = 0;
-        nint basePtr = (nint)buf;
+        nint basePtr = bufPtr;
         while (pos < len) {
             int b = NativeMemory.ReadUnaligned<byte>(basePtr + (nint)pos) & 255;
             pos = pos + 1;
@@ -244,7 +247,7 @@ public class ProtoReader {
     public long ReadFixed64() {
         ExpectWire(1, "fixed64");
         Need(8);
-        long v = NativeMemory.ReadUnaligned<long>((nint)buf + (nint)pos);
+        long v = NativeMemory.ReadUnaligned<long>(bufPtr + (nint)pos);
         pos = pos + 8;
         return v;
     }
@@ -254,7 +257,7 @@ public class ProtoReader {
     public long ReadFixed32() {
         ExpectWire(5, "fixed32");
         Need(4);
-        long v = (long)NativeMemory.ReadUnaligned<uint>((nint)buf + (nint)pos);
+        long v = (long)NativeMemory.ReadUnaligned<uint>(bufPtr + (nint)pos);
         pos = pos + 4;
         return v;
     }
@@ -265,13 +268,14 @@ public class ProtoReader {
         return BitsDouble(ReadFixed64());
     }
 
-    // string 字段（零临时 byte[]，直接从 buf 切片解码 UTF-8）。
+    // string 字段（零临时 byte[]，直接从 bufPtr 切片构造字符串）。
+    [AlwaysInline]
     public string ReadString() {
         ExpectWire(2, "length-delimited");
         int n = LenOf(ReadVarint());
         Need(n);
         if (n == 0) { return ""; }
-        string s = Encoding.GetString(buf, pos, n);
+        string s = StringBuilder.AllocStringFromPtr(bufPtr + (nint)pos, n);
         pos = pos + n;
         return s;
     }
@@ -283,10 +287,108 @@ public class ProtoReader {
         Need(n);
         byte[] out2 = new byte[n];
         if (n > 0) {
-            NativeMemory.Copy((nint)out2, (nint)buf + (nint)pos, n);
+            NativeMemory.Copy((nint)out2, bufPtr + (nint)pos, n);
         }
         pos = pos + n;
         return out2;
+    }
+
+    // packed repeated int32 批量读取。
+    public int[] ReadPackedInt32s() {
+        ExpectWire(2, "length-delimited");
+        int n = LenOf(ReadVarint());
+        Need(n);
+        if (n == 0) { return new int[0]; }
+        int end = pos + n;
+        int cap = n < 16 ? n : 16;
+        int[] arr = new int[cap];
+        int count = 0;
+        int savedLen = len;
+        len = end;
+        try {
+            while (pos < end) {
+                int v = (int)ReadVarint();
+                if (count >= arr.Length) {
+                    int[] grown = new int[arr.Length * 2];
+                    Array.Copy(arr, 0, grown, 0, count);
+                    arr = grown;
+                }
+                arr[count] = v;
+                count = count + 1;
+            }
+        } finally {
+            len = savedLen;
+        }
+        if (count == arr.Length) { return arr; }
+        int[] res = new int[count];
+        if (count > 0) { Array.Copy(arr, 0, res, 0, count); }
+        return res;
+    }
+
+    // packed repeated int64 批量读取。
+    public long[] ReadPackedInt64s() {
+        ExpectWire(2, "length-delimited");
+        int n = LenOf(ReadVarint());
+        Need(n);
+        if (n == 0) { return new long[0]; }
+        int end = pos + n;
+        int cap = n < 16 ? n : 16;
+        long[] arr = new long[cap];
+        int count = 0;
+        int savedLen = len;
+        len = end;
+        try {
+            while (pos < end) {
+                long v = ReadVarint();
+                if (count >= arr.Length) {
+                    long[] grown = new long[arr.Length * 2];
+                    Array.Copy(arr, 0, grown, 0, count);
+                    arr = grown;
+                }
+                arr[count] = v;
+                count = count + 1;
+            }
+        } finally {
+            len = savedLen;
+        }
+        if (count == arr.Length) { return arr; }
+        long[] res = new long[count];
+        if (count > 0) { Array.Copy(arr, 0, res, 0, count); }
+        return res;
+    }
+
+    // packed repeated fixed64 零解析批量读取。
+    public long[] ReadPackedFixed64s() {
+        ExpectWire(2, "length-delimited");
+        int n = LenOf(ReadVarint());
+        Need(n);
+        if ((n & 7) != 0) {
+            throw new ProtoException("packed fixed64 byte length not multiple of 8: " + Convert.ToString(n));
+        }
+        int count = n >> 3;
+        long[] res = new long[count];
+        if (n > 0) {
+            NativeMemory.Copy((nint)res, bufPtr + (nint)pos, n);
+        }
+        pos = pos + n;
+        return res;
+    }
+
+    // packed repeated double 零解析批量读取。
+    public double[] ReadPackedDoubles() {
+        ExpectWire(2, "length-delimited");
+        int n = LenOf(ReadVarint());
+        Need(n);
+        if ((n & 7) != 0) {
+            throw new ProtoException("packed double byte length not multiple of 8: " + Convert.ToString(n));
+        }
+        int count = n >> 3;
+        double[] res = new double[count];
+        if (n > 0) {
+            NativeMemory.Copy((nint)res, bufPtr + (nint)pos, n);
+        }
+        pos = pos + n;
+        return res;
     }
 
     // 嵌套消息：返回该字段的载荷字节（未解析）。要流式读

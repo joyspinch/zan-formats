@@ -7,12 +7,14 @@ public class ProtoWriter {
     public static long MaxTotalBytes = 536870912;
 
     byte[] buf;
+    nint bufPtr;
     int len;
     List<int>? openFields;
     List<int>? openMarks;
 
     public ProtoWriter() {
         buf = new byte[256];
+        bufPtr = (nint)buf;
         len = 0;
         openFields = null;
         openMarks = null;
@@ -35,10 +37,12 @@ public class ProtoWriter {
         while (c < need) { c = c * 2; }
         if (c > ProtoWriter.MaxTotalBytes) { c = ProtoWriter.MaxTotalBytes; }
         byte[] grown = new byte[(int)c];
+        nint gPtr = (nint)grown;
         if (len > 0) {
-            NativeMemory.Copy((nint)grown, (nint)buf, len);
+            NativeMemory.Copy(gPtr, bufPtr, len);
         }
         buf = grown;
+        bufPtr = gPtr;
     }
 
     [AlwaysInline]
@@ -64,7 +68,7 @@ public class ProtoWriter {
     [AlwaysInline]
     public void RawU8(int b) {
         EnsureRoom(1);
-        buf[len] = (byte)b;
+        NativeMemory.WriteUnaligned<byte>(bufPtr + (nint)len, (byte)b);
         len = len + 1;
     }
 
@@ -84,7 +88,7 @@ public class ProtoWriter {
     [AlwaysInline]
     int WriteVarintAt(int at, long v) {
         ulong u = unchecked((ulong)v);
-        nint dst = (nint)buf + (nint)at;
+        nint dst = bufPtr + (nint)at;
         if (u < 128UL) {
             NativeMemory.WriteUnaligned<byte>(dst, (byte)u);
             return at + 1;
@@ -98,7 +102,7 @@ public class ProtoWriter {
 
     [NoInline]
     private int WriteVarintMulti(int at, ulong u) {
-        nint basePtr = (nint)buf;
+        nint basePtr = bufPtr;
         while ((u & ~127UL) != 0UL) {
             NativeMemory.WriteUnaligned<byte>(basePtr + (nint)at, (byte)((u & 127UL) | 128UL));
             at = at + 1;
@@ -114,7 +118,7 @@ public class ProtoWriter {
             ProtoWriter.ThrowFieldOutOfRange(field);
         }
         if (field <= 15) {
-            NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)at, (byte)((field << 3) | wire));
+            NativeMemory.WriteUnaligned<byte>(bufPtr + (nint)at, (byte)((field << 3) | wire));
             return at + 1;
         }
         return WriteVarintAt(at, ((long)field << 3) | (long)wire);
@@ -123,7 +127,7 @@ public class ProtoWriter {
     public void RawVarint(long v) {
         if (v >= 0 && v < 128) {
             EnsureRoom(1);
-            NativeMemory.WriteUnaligned<byte>((nint)buf + (nint)len, (byte)v);
+            NativeMemory.WriteUnaligned<byte>(bufPtr + (nint)len, (byte)v);
             len = len + 1;
             return;
         }
@@ -133,13 +137,13 @@ public class ProtoWriter {
 
     public void RawFixed64(long v) {
         EnsureRoom(8);
-        NativeMemory.WriteUnaligned<long>((nint)buf + (nint)len, v);
+        NativeMemory.WriteUnaligned<long>(bufPtr + (nint)len, v);
         len = len + 8;
     }
 
     public void RawFixed32(long v) {
         EnsureRoom(4);
-        NativeMemory.WriteUnaligned<uint>((nint)buf + (nint)len, unchecked((uint)v));
+        NativeMemory.WriteUnaligned<uint>(bufPtr + (nint)len, unchecked((uint)v));
         len = len + 4;
     }
 
@@ -182,7 +186,7 @@ public class ProtoWriter {
         int at = WriteTagAt(len, field, 2);
         at = WriteVarintAt(at, n);
         if (n > 0) {
-            NativeMemory.Copy((nint)buf + (nint)at, (nint)s, n);
+            NativeMemory.Copy(bufPtr + (nint)at, (nint)s, n);
         }
         len = at + n;
     }
@@ -217,7 +221,7 @@ public class ProtoWriter {
         int at = WriteTagAt(len, field, 2);
         at = WriteVarintAt(at, count);
         if (count > 0) {
-            NativeMemory.Copy((nint)buf + (nint)at, (nint)v + (nint)offset, count);
+            NativeMemory.Copy(bufPtr + (nint)at, (nint)v + (nint)offset, count);
         }
         len = at + count;
     }
@@ -225,18 +229,72 @@ public class ProtoWriter {
     public void WriteFixed64(int field, long v) {
         EnsureRoom(13);
         int at = WriteTagAt(len, field, 1);
-        NativeMemory.WriteUnaligned<long>((nint)buf + (nint)at, v);
+        NativeMemory.WriteUnaligned<long>(bufPtr + (nint)at, v);
         len = at + 8;
     }
 
     public void WriteFixed32(int field, long v) {
         EnsureRoom(9);
         int at = WriteTagAt(len, field, 5);
-        NativeMemory.WriteUnaligned<uint>((nint)buf + (nint)at, unchecked((uint)v));
+        NativeMemory.WriteUnaligned<uint>(bufPtr + (nint)at, unchecked((uint)v));
         len = at + 4;
     }
 
     public void WriteDouble(int field, double v) { WriteFixed64(field, DoubleBits(v)); }
+
+    // packed repeated int32 批量写出。
+    public void WritePackedInt32s(int field, int[] vals) {
+        if (vals == null || vals.Length == 0) { return; }
+        int total = 0;
+        for (int i = 0; i < vals.Length; i = i + 1) {
+            total = total + ProtoWriter.VarintSize((long)vals[i]);
+        }
+        EnsureRoom(15 + total);
+        int at = WriteTagAt(len, field, 2);
+        at = WriteVarintAt(at, total);
+        for (int i = 0; i < vals.Length; i = i + 1) {
+            at = WriteVarintAt(at, (long)vals[i]);
+        }
+        len = at;
+    }
+
+    // packed repeated int64 批量写出。
+    public void WritePackedInt64s(int field, long[] vals) {
+        if (vals == null || vals.Length == 0) { return; }
+        int total = 0;
+        for (int i = 0; i < vals.Length; i = i + 1) {
+            total = total + ProtoWriter.VarintSize(vals[i]);
+        }
+        EnsureRoom(15 + total);
+        int at = WriteTagAt(len, field, 2);
+        at = WriteVarintAt(at, total);
+        for (int i = 0; i < vals.Length; i = i + 1) {
+            at = WriteVarintAt(at, vals[i]);
+        }
+        len = at;
+    }
+
+    // packed repeated fixed64 零逐项编码批量写出。
+    public void WritePackedFixed64s(int field, long[] vals) {
+        if (vals == null || vals.Length == 0) { return; }
+        int byteLen = vals.Length * 8;
+        EnsureRoom(15 + byteLen);
+        int at = WriteTagAt(len, field, 2);
+        at = WriteVarintAt(at, byteLen);
+        NativeMemory.Copy(bufPtr + (nint)at, (nint)vals, byteLen);
+        len = at + byteLen;
+    }
+
+    // packed repeated double 零逐项编码批量写出。
+    public void WritePackedDoubles(int field, double[] vals) {
+        if (vals == null || vals.Length == 0) { return; }
+        int byteLen = vals.Length * 8;
+        EnsureRoom(15 + byteLen);
+        int at = WriteTagAt(len, field, 2);
+        at = WriteVarintAt(at, byteLen);
+        NativeMemory.Copy(bufPtr + (nint)at, (nint)vals, byteLen);
+        len = at + byteLen;
+    }
 
     public int BeginMessage(int field) {
         if (field < 1 || field > 536870911) {
@@ -249,14 +307,14 @@ public class ProtoWriter {
         int mark = len;
         if (field <= 15) {
             EnsureRoom(2);
-            NativeMemory.WriteUnaligned<ushort>((nint)buf + (nint)mark, (ushort)((field << 3) | 2));
+            NativeMemory.WriteUnaligned<ushort>(bufPtr + (nint)mark, (ushort)((field << 3) | 2));
             len = mark + 2;
         } else {
             long tag = ((long)field << 3) | 2L;
             int reserved = ProtoWriter.VarintSize(tag) + 1;
             EnsureRoom(reserved);
             int at = WriteVarintAt(mark, tag);
-            buf[at] = 0;
+            NativeMemory.WriteUnaligned<byte>(bufPtr + (nint)at, (byte)0);
             len = mark + reserved;
         }
         openFields!.Add(field);
@@ -278,7 +336,7 @@ public class ProtoWriter {
         int payload = len - (mark + reserved);
         if (payload < 128) {
             // 95%+ 子消息长度 < 128：直接原地写回 1 字节长度，零字节搬移。
-            buf[mark + tagSize] = (byte)payload;
+            NativeMemory.WriteUnaligned<byte>(bufPtr + (nint)(mark + tagSize), (byte)payload);
             return;
         }
         int lenSize = ProtoWriter.VarintSize(payload);
@@ -293,7 +351,7 @@ public class ProtoWriter {
     public byte[] ToBytes() {
         byte[] out2 = new byte[len];
         if (len > 0) {
-            NativeMemory.Copy((nint)out2, (nint)buf, len);
+            NativeMemory.Copy((nint)out2, bufPtr, len);
         }
         return out2;
     }

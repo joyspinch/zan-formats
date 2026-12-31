@@ -1,14 +1,15 @@
 using System;
-using Zan.Json;
+using System.Numerics;
+using System.Runtime.Intrinsics;
 using System.Text;
+using Zan.Json;
 
 namespace Zan.Formats.Toml;
 
 // 递归下降 TOML 解析器（Toml.Parse 的实现），值树落
 // <see cref="JsonValue"/>：整数/浮点走 number，四种日期时间按原文
 // 存字符串，表/行内表落 object，数组落 array。
-// 字节游标风格与 System.Xml/Json 一致：<c>s[pos] &amp; 255</c> 逐字节
-// 判别，格式非法立即抛 <see cref="TomlException"/>（带行列号）。
+// 裸指针游标 + Vector128 16B 字符串扫描，格式非法立即抛 <see cref="TomlException"/>（带行列号）。
 // 有意宽松的三处（都在 README 声明）：行内表允许跨行；被点号键
 // 打开过的表允许再被表头补键；表头重复只查"完全相同的头"。
 public class TomlParser {
@@ -38,6 +39,11 @@ public class TomlParser {
 
     public TomlParser() {}
 
+    [AlwaysInline]
+    int B(int idx) {
+        return (int)NativeMemory.ReadUnaligned<byte>(sPtr + (nint)idx);
+    }
+
     // 解析入口。格式非法抛 TomlException（带行列号）。
     public static JsonValue? Parse(string src) {
         if (src == null) { throw new TomlException("null TOML input"); }
@@ -65,7 +71,7 @@ public class TomlParser {
         while (pos < len) {
             SkipWsNewlinesComments();
             if (pos >= len) { break; }
-            int c = CurB();
+            int c = B(pos);
             if (c == 91) {  // '['
                 ReadTableHeader();
             } else {
@@ -77,12 +83,12 @@ public class TomlParser {
 
     // 表头：[a.b.c] 或 [[arr]]。单段表头走零 List / 零 StringBuilder 快路径。
     void ReadTableHeader() {
-        bool arrayTable = Has("[[");
+        bool arrayTable = pos + 1 < len && B(pos) == 91 && B(pos + 1) == 91;
         pos = pos + (arrayTable ? 2 : 1);
         SkipH();
         string firstKey = ReadKey();
         SkipH();
-        if (arrayTable && pos + 1 < len && (s[pos] & 255) == 93 && (s[pos + 1] & 255) == 93) {
+        if (arrayTable && pos + 1 < len && B(pos) == 93 && B(pos + 1) == 93) {
             pos = pos + 2;
             EndOfLine("table header");
             cur = NavigateSingleHeader(firstKey, true);
@@ -96,7 +102,7 @@ public class TomlParser {
         }
         List<string> path = new List<string>();
         path.Add(firstKey);
-        while (pos < len && CurB() == 46) {
+        while (pos < len && B(pos) == 46) {
             pos = pos + 1;
             SkipH();
             path.Add(ReadKey());
@@ -104,7 +110,7 @@ public class TomlParser {
             SkipH();
         }
         if (arrayTable) {
-            if (!Has("]]")) { Err("expected ']]'"); }
+            if (!(pos + 1 < len && B(pos) == 93 && B(pos + 1) == 93)) { Err("expected ']]'"); }
             pos = pos + 2;
         } else {
             if (CurB() != 93) { Err("expected ']'"); }  // ']'
@@ -154,7 +160,7 @@ public class TomlParser {
         if (depth > TomlParser.MaxDepth) { Err("TOML nesting too deep"); }
         string firstKey = ReadKey();
         SkipH();
-        if (CurB() == 61) {  // 单段键快路径（无点号，零 List 分配，零 CheckCycle）
+        if (pos < len && B(pos) == 61) {  // 单段键快路径（无点号，零 List 分配，零 CheckCycle）
             pos = pos + 1;
             SkipH();
             JsonValue v = ReadValue(depth);
@@ -168,7 +174,7 @@ public class TomlParser {
         }
         List<string> path = new List<string>();
         path.Add(firstKey);
-        while (pos < len && CurB() == 46) {
+        while (pos < len && B(pos) == 46) {
             pos = pos + 1;
             SkipH();
             path.Add(ReadKey());
@@ -205,11 +211,11 @@ public class TomlParser {
         if (c == 34) { return ReadBasicString(); }  // '"'
         if (c == 39) { return ReadLiteralString(); }  // '\''
         int start = pos;
-        Span<byte> buf = new Span<byte>(sPtr, len);
+        nint sp = sPtr;
         int h = -2128831035;
         unchecked {
             while (pos < len) {
-                int d = buf[pos] & 255;
+                int d = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
                 bool ok = (d >= 97 && d <= 122) || (d >= 65 && d <= 90)
                     || (d >= 48 && d <= 57) || d == 95 || d == 45
                     || d >= 128;  // [A-Za-z0-9_-] + 非 ASCII
@@ -220,21 +226,37 @@ public class TomlParser {
         }
         int n = pos - start;
         if (n == 0) { Err("expected a key"); }
+        nint kp = sp + (nint)start;
         if (n <= 32) {
             int slot = h & 63;
             string cached = keyCache[slot];
             if (cached != null && cached.Length == n) {
+                nint cp = (nint)cached;
+                int i = 0;
                 bool eq = true;
-                for (int i = 0; i < n; i = i + 1) {
-                    if ((buf[start + i] & 255) != (cached[i] & 255)) { eq = false; break; }
+                while (i + 8 <= n) {
+                    if (NativeMemory.ReadUnaligned<long>(kp + (nint)i) != NativeMemory.ReadUnaligned<long>(cp + (nint)i)) {
+                        eq = false;
+                        break;
+                    }
+                    i = i + 8;
+                }
+                if (eq) {
+                    while (i < n) {
+                        if (NativeMemory.ReadUnaligned<byte>(kp + (nint)i) != NativeMemory.ReadUnaligned<byte>(cp + (nint)i)) {
+                            eq = false;
+                            break;
+                        }
+                        i = i + 1;
+                    }
                 }
                 if (eq) { return cached; }
             }
-            string fresh = s.Substring(start, n);
+            string fresh = StringBuilder.AllocStringFromPtr(kp, n);
             keyCache[slot] = fresh;
             return fresh;
         }
-        return s.Substring(start, n);
+        return StringBuilder.AllocStringFromPtr(kp, n);
     }
 
     // 值分派：字符串/数组/行内表/布尔/数字与日期时间。
@@ -242,24 +264,24 @@ public class TomlParser {
         if (depth > TomlParser.MaxDepth) { Err("TOML nesting too deep"); }
         int c = CurB();
         if (c == 34) {  // '"'
-            if (Has("\"\"\"")) { return JsonValue.NewStr(ReadMultilineBasic()); }
+            if (pos + 2 < len && B(pos + 1) == 34 && B(pos + 2) == 34) { return JsonValue.NewStr(ReadMultilineBasic()); }
             return JsonValue.NewStr(ReadBasicString());
         }
         if (c == 39) {  // '\''
-            if (Has("'''")) { return JsonValue.NewStr(ReadMultilineLiteral()); }
+            if (pos + 2 < len && B(pos + 1) == 39 && B(pos + 2) == 39) { return JsonValue.NewStr(ReadMultilineLiteral()); }
             return JsonValue.NewStr(ReadLiteralString());
         }
         if (c == 91) { return ReadArray(depth); }  // '['
         if (c == 123) { return ReadInlineTable(depth); }  // '{'
         if (c == 116) {
-            if (pos + 4 <= len && (s[pos + 1] & 255) == 114 && (s[pos + 2] & 255) == 117 && (s[pos + 3] & 255) == 101) {
+            if (pos + 4 <= len && B(pos + 1) == 114 && B(pos + 2) == 117 && B(pos + 3) == 101) {
                 pos = pos + 4;
                 return JsonValue.NewBool(true);
             }
             Err("invalid value");
         }
         if (c == 102) {
-            if (pos + 5 <= len && (s[pos + 1] & 255) == 97 && (s[pos + 2] & 255) == 108 && (s[pos + 3] & 255) == 115 && (s[pos + 4] & 255) == 101) {
+            if (pos + 5 <= len && B(pos + 1) == 97 && B(pos + 2) == 108 && B(pos + 3) == 115 && B(pos + 4) == 101) {
                 pos = pos + 5;
                 return JsonValue.NewBool(false);
             }
@@ -317,18 +339,18 @@ public class TomlParser {
     // 其余（日期/浮点/下划线/0x/0o/0b/19位大整数/inf/nan）回落完整解析。
     JsonValue ReadNumberOrDatetime() {
         int start = pos;
-        Span<byte> buf = new Span<byte>(sPtr, len);
+        nint sp = sPtr;
         int dStart = start;
         bool neg = false;
         if (pos < len) {
-            int c0 = buf[pos] & 255;
+            int c0 = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
             if (c0 == 45) { neg = true; dStart = start + 1; pos = pos + 1; }
             else if (c0 == 43) { dStart = start + 1; pos = pos + 1; }
         }
         bool pureDigits = true;
         long fastVal = 0L;
         while (pos < len) {
-            int c = buf[pos] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
             if (c >= 48 && c <= 57) {
                 if (pureDigits && pos - dStart < 18) {
                     fastVal = fastVal * 10L + (long)(c - 48);
@@ -344,7 +366,7 @@ public class TomlParser {
                 continue;
             }
             if (c == 32 && pos + 1 < len) {  // ' '
-                int nxt = buf[pos + 1] & 255;
+                int nxt = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)(pos + 1));
                 if (nxt >= 48 && nxt <= 57) {  // datetime 空格分隔
                     pureDigits = false;
                     pos = pos + 1;
@@ -356,12 +378,12 @@ public class TomlParser {
         if (pos == start) { Err("expected a value"); }
         int dLen = pos - dStart;
         if (pureDigits && dLen >= 1 && dLen <= 18) {
-            if (dLen > 1 && (buf[dStart] & 255) == 48) {
-                Err("leading zeros are not allowed in TOML integers: " + s.Substring(start, pos - start));
+            if (dLen > 1 && NativeMemory.ReadUnaligned<byte>(sp + (nint)dStart) == 48) {
+                Err("leading zeros are not allowed in TOML integers: " + StringBuilder.AllocStringFromPtr(sp + (nint)start, pos - start));
             }
             return JsonValue.NewInt(neg ? -fastVal : fastVal);
         }
-        string tok = s.Substring(start, pos - start);
+        string tok = StringBuilder.AllocStringFromPtr(sp + (nint)start, pos - start);
         string t = Buffer.IndexOf(tok, 0, tok.Length, (byte)95) >= 0 ? TomlParser.Strip(tok, "_") : tok;
         // 日期时间：以 4 位年份起头（YYYY-MM-DD...）或纯时间 HH:MM...
         if (TomlParser.DateLike(t)) { return JsonValue.NewStr(tok); }
@@ -387,17 +409,40 @@ public class TomlParser {
         return JsonValue.NewDouble(d);
     }
 
-    // 基本字符串 "..."：转义 \b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX。
+    // 基本字符串 "..."：Vector128 16B 扫描 + 转义 \b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX。
     string ReadBasicString() {
         pos = pos + 1;  // 消费 '"'
         int runStart = pos;
         StringBuilder? sb = null;
-        nint sp = (nint)s;
+        nint sp = sPtr;
+        if (len - pos >= 16) {
+            Vector128 vq = Vector128.Create((byte)34);
+            Vector128 vbs = Vector128.Create((byte)92);
+            Vector128 vdel = Vector128.Create((byte)127);
+            Vector128 maskE0 = Vector128.Create((byte)0xE0);
+            Vector128 zero = Vector128.Zero;
+            while (len - pos >= 16) {
+                Vector128 chunk = Vector128.Load(sp + (nint)pos);
+                Vector128 isC0 = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vq), Vector128.Equals(chunk, vbs));
+                Vector128 m2 = Vector128.Or(isC0, Vector128.Equals(chunk, vdel));
+                Vector128 matched = Vector128.Or(m1, m2);
+                if (matched.Low != 0L) {
+                    pos = pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
+                    break;
+                }
+                if (matched.High != 0L) {
+                    pos = pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
+                    break;
+                }
+                pos = pos + 16;
+            }
+        }
         while (pos < len) {
-            int c = s[pos] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
             if (c == 34) {
                 if (sb == null) {
-                    string direct = s.Substring(runStart, pos - runStart);
+                    string direct = pos == runStart ? "" : StringBuilder.AllocStringFromPtr(sp + (nint)runStart, pos - runStart);
                     pos = pos + 1;
                     return direct;
                 }
@@ -428,25 +473,26 @@ public class TomlParser {
     string ReadMultilineBasic() {
         pos = pos + 3;  // 消费 """
         if (CurB() == 10) { pos = pos + 1; }  // 首换行剥掉
-        else if (CurB() == 13 && pos + 1 < len && (s[pos + 1] & 255) == 10) {
+        else if (CurB() == 13 && pos + 1 < len && B(pos + 1) == 10) {
             pos = pos + 2;
         }
         int runStart = pos;
         StringBuilder? sb = null;
+        nint sp = sPtr;
         while (pos < len) {
-            int c = s[pos] & 255;
-            if (c == 34 && pos + 2 < len && (s[pos + 1] & 255) == 34 && (s[pos + 2] & 255) == 34) {
+            int c = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
+            if (c == 34 && pos + 2 < len && B(pos + 1) == 34 && B(pos + 2) == 34) {
                 // 内容里的 " 允许出现在界定符前："""" = 引号 + 收口。
-                if (pos + 3 < len && (s[pos + 3] & 255) == 34) {
+                if (pos + 3 < len && B(pos + 3) == 34) {
                     pos = pos + 1;
                     continue;
                 }
                 if (sb == null) {
-                    string direct = s.Substring(runStart, pos - runStart);
+                    string direct = pos == runStart ? "" : StringBuilder.AllocStringFromPtr(sp + (nint)runStart, pos - runStart);
                     pos = pos + 3;
                     return direct;
                 }
-                if (pos > runStart) { sb.Append(new StringView(sPtr + (nint)runStart, pos - runStart)); }
+                if (pos > runStart) { sb.Append(new StringView(sp + (nint)runStart, pos - runStart)); }
                 pos = pos + 3;
                 return sb.ToString();
             }
@@ -455,12 +501,12 @@ public class TomlParser {
             }
             if (c == 92) {
                 if (sb == null) { sb = new StringBuilder(); }
-                if (pos > runStart) { sb.Append(new StringView(sPtr + (nint)runStart, pos - runStart)); }
-                if (TomlParser.LineBackslash(s, pos, len)) {
+                if (pos > runStart) { sb.Append(new StringView(sp + (nint)runStart, pos - runStart)); }
+                if (TomlParser.LineBackslash(sp, pos, len)) {
                     // 行尾反斜杠：吃掉反斜杠 + 空白 + 换行。
                     pos = pos + 1;
                     while (pos < len) {
-                        int w = s[pos] & 255;
+                        int w = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
                         if (w == 32 || w == 9 || w == 10 || w == 13) {
                             pos = pos + 1;
                         } else {
@@ -480,14 +526,35 @@ public class TomlParser {
         return "";
     }
 
-    // 字面字符串 '...'：内容原样，无转义。
+    // 字面字符串 '...'：Vector128 16B 扫描，内容原样，无转义。
     string ReadLiteralString() {
         pos = pos + 1;
         int start = pos;
+        nint sp = sPtr;
+        if (len - pos >= 16) {
+            Vector128 vsq = Vector128.Create((byte)39);
+            Vector128 vdel = Vector128.Create((byte)127);
+            Vector128 maskE0 = Vector128.Create((byte)0xE0);
+            Vector128 zero = Vector128.Zero;
+            while (len - pos >= 16) {
+                Vector128 chunk = Vector128.Load(sp + (nint)pos);
+                Vector128 isC0 = Vector128.Equals(Vector128.And(chunk, maskE0), zero);
+                Vector128 matched = Vector128.Or(Vector128.Equals(chunk, vsq), Vector128.Or(isC0, Vector128.Equals(chunk, vdel)));
+                if (matched.Low != 0L) {
+                    pos = pos + (BitOperations.TrailingZeroCount(matched.Low) >> 3);
+                    break;
+                }
+                if (matched.High != 0L) {
+                    pos = pos + 8 + (BitOperations.TrailingZeroCount(matched.High) >> 3);
+                    break;
+                }
+                pos = pos + 16;
+            }
+        }
         while (pos < len) {
-            int c = s[pos] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
             if (c == 39) {  // '\''
-                string t = s.Substring(start, pos - start);
+                string t = pos == start ? "" : StringBuilder.AllocStringFromPtr(sp + (nint)start, pos - start);
                 pos = pos + 1;
                 return t;
             }
@@ -505,21 +572,22 @@ public class TomlParser {
     string ReadMultilineLiteral() {
         pos = pos + 3;
         if (CurB() == 10) { pos = pos + 1; }
-        else if (CurB() == 13 && pos + 1 < len && (s[pos + 1] & 255) == 10) {
+        else if (CurB() == 13 && pos + 1 < len && B(pos + 1) == 10) {
             pos = pos + 2;
         }
         int start = pos;
+        nint sp = sPtr;
         while (pos < len) {
-            int mc = s[pos] & 255;
+            int mc = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
             if ((mc < 32 && mc != 9 && mc != 10 && mc != 13) || mc == 127) {
                 Err("control character in multi-line literal string");
             }
-            if (Has("'''")) {
-                if (pos + 3 < len && (s[pos + 3] & 255) == 39) {
+            if (mc == 39 && pos + 2 < len && B(pos + 1) == 39 && B(pos + 2) == 39) {
+                if (pos + 3 < len && B(pos + 3) == 39) {
                     pos = pos + 1;  // 内容里的 '
                     continue;
                 }
-                string t = s.Substring(start, pos - start);
+                string t = pos == start ? "" : StringBuilder.AllocStringFromPtr(sp + (nint)start, pos - start);
                 pos = pos + 3;
                 return t;
             }
@@ -633,26 +701,29 @@ public class TomlParser {
     }
 
     // 行尾收口：水平空白 + 可选注释，然后必须换行或 EOF。
+    [AlwaysInline]
     void EndOfLine(string what) {
         SkipH();
-        if (CurB() == 35) {  // '#'
+        if (pos < len && B(pos) == 35) {  // '#'
             int nl = Buffer.IndexOf(s, pos, len - pos, (byte)10);
             pos = nl < 0 ? len : nl;
         }
         if (pos >= len) { return; }
-        int c = CurB();
+        int c = B(pos);
         if (c == 10) { pos = pos + 1; return; }
         if (c == 13) {
             pos = pos + 1;
-            if (pos < len && (s[pos] & 255) == 10) { pos = pos + 1; }
+            if (pos < len && B(pos) == 10) { pos = pos + 1; }
             return;
         }
         Err("unexpected content after " + what);
     }
 
+    [AlwaysInline]
     void SkipWsNewlinesComments() {
+        nint sp = sPtr;
         while (pos < len) {
-            int c = s[pos] & 255;
+            byte c = NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
             if (c == 32 || c == 9 || c == 10 || c == 13) {
                 pos = pos + 1;
             } else if (c == 35) {  // '#'
@@ -664,23 +735,28 @@ public class TomlParser {
         }
     }
 
+    [AlwaysInline]
     void SkipH() {
+        nint sp = sPtr;
         while (pos < len) {
-            int c = s[pos] & 255;
+            byte c = NativeMemory.ReadUnaligned<byte>(sp + (nint)pos);
             if (c == 32 || c == 9) { pos = pos + 1; } else { return; }
         }
     }
 
+    [AlwaysInline]
     int CurB() {
         if (pos >= len) { return -1; }
-        return s[pos] & 255;
+        return (int)NativeMemory.ReadUnaligned<byte>(sPtr + (nint)pos);
     }
 
     bool Has(string lit) {
         int n = lit.Length;
         if (pos + n > len) { return false; }
+        nint lp = (nint)lit;
+        nint sp = sPtr + (nint)pos;
         for (int i = 0; i < n; i = i + 1) {
-            if ((s[pos + i] & 255) != (lit[i] & 255)) { return false; }
+            if (NativeMemory.ReadUnaligned<byte>(sp + (nint)i) != NativeMemory.ReadUnaligned<byte>(lp + (nint)i)) { return false; }
         }
         return true;
     }
@@ -693,7 +769,7 @@ public class TomlParser {
     // 转义体：pos 指在 '\' 之后，读一个转义并追加进 sb。
     void ReadEscape(StringBuilder sb) {
         if (pos >= len) { Err("unterminated escape"); }
-        int c = s[pos] & 255;
+        int c = B(pos);
         pos = pos + 1;
         if (c == 98) { sb.Append(Encoding.CharFromCode(8)); }  // \b
         else if (c == 116) { sb.Append("\t"); }  // \t
@@ -707,7 +783,7 @@ public class TomlParser {
             if (pos + digits > len) { Err("truncated \\u escape"); }
             long cp = 0L;
             for (int i = 0; i < digits; i = i + 1) {
-                int d = TomlParser.HexVal(s[pos + i] & 255);
+                int d = TomlParser.HexVal(B(pos + i));
                 if (d < 0) { Err("bad hex digit in \\u escape"); }
                 cp = cp * 16L + (long)d;
             }
@@ -730,7 +806,7 @@ public class TomlParser {
         int col = 1;
         int stop = pos < len ? pos : len;
         for (int i = 0; i < stop; i = i + 1) {
-            if ((s[i] & 255) == 10) {
+            if (B(i) == 10) {
                 line = line + 1;
                 col = 1;
             } else {
@@ -893,10 +969,10 @@ public class TomlParser {
     }
 
     // 反斜杠后是否跟"到行尾只有空白"（行拼接形态）。
-    private static bool LineBackslash(string s, int pos, int len) {
+    private static bool LineBackslash(nint sp, int pos, int len) {
         int i = pos + 1;
         while (i < len) {
-            int c = s[i] & 255;
+            int c = (int)NativeMemory.ReadUnaligned<byte>(sp + (nint)i);
             if (c == 32 || c == 9) {
                 i = i + 1;
                 continue;
