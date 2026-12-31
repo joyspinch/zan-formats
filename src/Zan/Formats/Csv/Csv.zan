@@ -122,8 +122,12 @@ public class Csv {
                 Vector128 m1 = Vector128.Or(Vector128.Equals(chunk, vSep), Vector128.Equals(chunk, vQuote));
                 Vector128 m2 = Vector128.Or(Vector128.Equals(chunk, vLf), Vector128.Equals(chunk, vCr));
                 Vector128 matched = Vector128.Or(m1, m2);
-                ulong loMask = (ulong)matched.Low & 0x8080808080808080UL;
-                ulong hiMask = (ulong)matched.High & 0x8080808080808080UL;
+                ulong loMask = 0UL;
+                ulong hiMask = 0UL;
+                unchecked {
+                    loMask = (ulong)matched.Low & 0x8080808080808080UL;
+                    hiMask = (ulong)matched.High & 0x8080808080808080UL;
+                }
                 if (loMask == 0UL && hiMask == 0UL) {
                     dirty = true;
                     i = i + 16;

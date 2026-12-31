@@ -465,8 +465,10 @@ public class YamlParser {
         if (klen > 32) { return StringBuilder.AllocStringFromPtr(kp, klen); }
         if (keyCache == null) { keyCache = new string[64]; }
         uint h = 2166136261U;
-        for (int i = 0; i < klen; i = i + 1) {
-            h = (h ^ (uint)NativeMemory.ReadUnaligned<byte>(kp + (nint)i)) * 16777619U;
+        unchecked {
+            for (int i = 0; i < klen; i = i + 1) {
+                h = (h ^ (uint)NativeMemory.ReadUnaligned<byte>(kp + (nint)i)) * 16777619U;
+            }
         }
         int slot = (int)(h & 63U);
         string cached = keyCache[slot];
@@ -1090,10 +1092,36 @@ public class YamlParser {
         else if (c == 102) { sb.Append(Encoding.Utf8FromCodePoint(12)); }
         else if (c == 117) {  // \uXXXX
             int cp = Hex4(s, at);
-            sb.Append(Encoding.Utf8FromCodePoint(cp));
             at = at + 4;
+            if (cp == 0) {
+                throw new YamlException("escape \\u0000 not supported (line "
+                    + Convert.ToString(lastLineNo) + ")");
+            }
+            if (cp >= 55296 && cp <= 56319) {
+                if (at + 5 < s.Length && (s[at] & 255) == 92 && (s[at + 1] & 255) == 117) {
+                    int lo = Hex4(s, at + 2);
+                    if (lo >= 56320 && lo <= 57343) {
+                        cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
+                        at = at + 6;
+                    } else {
+                        throw new YamlException("unpaired UTF-16 surrogate in \\u escape (line "
+                            + Convert.ToString(lastLineNo) + ")");
+                    }
+                } else {
+                    throw new YamlException("unpaired UTF-16 surrogate in \\u escape (line "
+                        + Convert.ToString(lastLineNo) + ")");
+                }
+            } else if (cp >= 56320 && cp <= 57343) {
+                throw new YamlException("unpaired UTF-16 surrogate in \\u escape (line "
+                    + Convert.ToString(lastLineNo) + ")");
+            }
+            sb.Append(Encoding.Utf8FromCodePoint(cp));
         } else if (c == 120) {  // \xXX
             int cp = Hex2(s, at);
+            if (cp == 0) {
+                throw new YamlException("escape \\x00 not supported (line "
+                    + Convert.ToString(lastLineNo) + ")");
+            }
             sb.Append(Encoding.Utf8FromCodePoint(cp));
             at = at + 2;
         } else {

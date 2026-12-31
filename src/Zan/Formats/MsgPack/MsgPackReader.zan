@@ -730,7 +730,13 @@ public class MsgPackReader {
             case 204: return (long)U8();
             case 205: return (long)U16BE();
             case 206: return U32BE();
-            case 207: return U64BE();
+            case 207: {
+                long v = U64BE();
+                if (v < 0) {
+                    throw new MsgPackException("uint64 value overflows signed int64 at byte " + Convert.ToString(pos - 8));
+                }
+                return v;
+            }
             case 208: return (long)S8();
             case 209: return (long)S16();
             case 210: return (long)(int)U32BE();
@@ -748,6 +754,12 @@ public class MsgPackReader {
         pos = p + 1;
         if (b == 203) { return BitsDouble(U64BE()); }
         if (b == 202) { return BitsSingle((int)U32BE()); }
+        if (b == 207) {
+            long v = U64BE();
+            if (v >= 0) { return (double)v; }
+            long hi = (v >> 1) & 9223372036854775807;
+            return (double)hi * 2.0 + (double)(v & 1);
+        }
         if (b < 128) { return (double)b; }
         if (b >= 224) { return (double)(b - 256); }
         return (double)ReadInt64Slow(b);
@@ -804,31 +816,43 @@ public class MsgPackReader {
     [AlwaysInline]
     public int ReadArrayHeader() {
         int b = U8();
-        if (b >= 144 && b <= 159) { return b & 15; }
-        if (b == 220) { return U16BE(); }
-        if (b == 221) {
+        int n;
+        if (b >= 144 && b <= 159) { n = b & 15; }
+        else if (b == 220) { n = U16BE(); }
+        else if (b == 221) {
             long nL = U32BE();
             if (nL < 0 || nL > 1000000) {
                 throw new MsgPackException("array length out of bounds: " + Convert.ToString(nL));
             }
-            return (int)nL;
+            n = (int)nL;
+        } else {
+            throw new MsgPackException("expected array header at byte " + Convert.ToString(pos - 1));
         }
-        throw new MsgPackException("expected array header at byte " + Convert.ToString(pos - 1));
+        if (n > len - pos) {
+            throw new MsgPackException("truncated array at byte " + Convert.ToString(pos));
+        }
+        return n;
     }
 
     [AlwaysInline]
     public int ReadMapHeader() {
         int b = U8();
-        if (b >= 128 && b <= 143) { return b & 15; }
-        if (b == 222) { return U16BE(); }
-        if (b == 223) {
+        int n;
+        if (b >= 128 && b <= 143) { n = b & 15; }
+        else if (b == 222) { n = U16BE(); }
+        else if (b == 223) {
             long nL = U32BE();
             if (nL < 0 || nL > 1000000) {
                 throw new MsgPackException("map size out of bounds: " + Convert.ToString(nL));
             }
-            return (int)nL;
+            n = (int)nL;
+        } else {
+            throw new MsgPackException("expected map header at byte " + Convert.ToString(pos - 1));
         }
-        throw new MsgPackException("expected map header at byte " + Convert.ToString(pos - 1));
+        if (n > (len - pos) / 2) {
+            throw new MsgPackException("truncated map at byte " + Convert.ToString(pos));
+        }
+        return n;
     }
 
     public void SkipValue() {

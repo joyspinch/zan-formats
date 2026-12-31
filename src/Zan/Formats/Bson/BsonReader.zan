@@ -586,7 +586,7 @@ public class BsonReader {
     [AlwaysInline]
     public int ReadElementHeader(int bodyEnd, out string name) {
         int p = pos;
-        if (p >= len) { ThrowTruncated(); }
+        if (p >= len || p >= bodyEnd) { ThrowTruncated(); }
         int t = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
         pos = p + 1;
         if (t == 0) {
@@ -604,7 +604,7 @@ public class BsonReader {
     [AlwaysInline]
     public int ReadArrayElementType(int bodyEnd) {
         int p = pos;
-        if (p >= len) { ThrowTruncated(); }
+        if (p >= len || p >= bodyEnd) { ThrowTruncated(); }
         int t = NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)p) & 255;
         pos = p + 1;
         if (t == 0) {
@@ -660,46 +660,68 @@ public class BsonReader {
 
     // O(1) 零分配跳过当前 BSON 元素载荷（含嵌套文档/数组直接按长度头跳步）。
     public void SkipElement(int t) {
+        SkipElementBounded(t, len);
+    }
+
+    // 带父文档边界约束的 O(1) 零分配跳过，防止畸形长度越过当前子文档的 bodyEnd。
+    public void SkipElement(int t, int bodyEnd) {
+        int limit = bodyEnd < len ? bodyEnd : len;
+        if (limit < pos) { ThrowTruncated(); }
+        SkipElementBounded(t, limit);
+    }
+
+    private void SkipElementBounded(int t, int limit) {
         switch (t) {
             case 1: case 9: case 17: case 18:
-                if (8 > len - pos) { ThrowTruncatedNeed(8); }
+                if (8 > limit - pos) { ThrowTruncatedNeed(8); }
                 pos = pos + 8;
                 return;
             case 2: case 13: case 14: {
+                if (4 > limit - pos) { ThrowTruncatedNeed(4); }
                 int n = S32LE();
-                if (n < 1 || n > len - pos) { ThrowTruncated(); }
+                if (n < 1 || n > 536870912 || n > limit - pos) { ThrowTruncated(); }
+                if (NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)(pos + n - 1)) != 0) {
+                    throw new BsonException("string missing NUL terminator at byte "
+                        + Convert.ToString(pos + n));
+                }
                 pos = pos + n;
                 return;
             }
             case 3: case 4: {
                 int lenAt = pos;
+                if (4 > limit - lenAt) { ThrowTruncatedNeed(4); }
                 int total = S32LE();
-                if (total < 5 || total > len - lenAt) { ThrowTruncated(); }
+                if (total < 5 || total > 536870912 || total > limit - lenAt) { ThrowTruncated(); }
+                if (NativeMemory.ReadUnaligned<byte>(bufPtr + (nint)(lenAt + total - 1)) != 0) {
+                    throw new BsonException("document missing NUL terminator at byte "
+                        + Convert.ToString(lenAt + total));
+                }
                 pos = lenAt + total;
                 return;
             }
             case 5: {
+                if (4 > limit - pos) { ThrowTruncatedNeed(4); }
                 int n = S32LE();
-                if (n < 0 || n + 1 > len - pos) { ThrowTruncated(); }
+                if (n < 0 || n > 536870912 || limit - pos < 1 || n > limit - pos - 1) { ThrowTruncated(); }
                 pos = pos + 1 + n;
                 return;
             }
             case 6: case 10: case 127: case 255:
                 return;
             case 7:
-                if (12 > len - pos) { ThrowTruncatedNeed(12); }
+                if (12 > limit - pos) { ThrowTruncatedNeed(12); }
                 pos = pos + 12;
                 return;
             case 8:
-                if (1 > len - pos) { ThrowTruncatedNeed(1); }
+                if (1 > limit - pos) { ThrowTruncatedNeed(1); }
                 pos = pos + 1;
                 return;
             case 16:
-                if (4 > len - pos) { ThrowTruncatedNeed(4); }
+                if (4 > limit - pos) { ThrowTruncatedNeed(4); }
                 pos = pos + 4;
                 return;
             case 19:
-                if (16 > len - pos) { ThrowTruncatedNeed(16); }
+                if (16 > limit - pos) { ThrowTruncatedNeed(16); }
                 pos = pos + 16;
                 return;
             default:

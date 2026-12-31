@@ -276,7 +276,7 @@ class FormatsDeepSecurityTests {
             try { Toml.Parse(badToml[i]); } catch (TomlException) { caught = true; }
             if (!caught) { throw new Exception("Bad TOML accepted idx=" + Convert.ToString(i)); }
         }
-        JsonValue goodToml = Toml.Parse("z = 0\nh = 0x10\nd = 2025-01-02\nt = 09:30:00\n");
+        JsonValue goodToml = Toml.Parse("z = 0\nh = 0x10\nd = 2025-01-02\nt = 09:30:00\n")!;
         if (goodToml.Get("z").AsInt(-1) != 0 || goodToml.Get("h").AsInt(-1) != 16) {
             throw new Exception("Valid TOML zero/hex regressed");
         }
@@ -317,6 +317,131 @@ class FormatsDeepSecurityTests {
             else if (fn == 4) { if (pr.ReadFixed64() != 9999999999L) { throw new Exception("proto f64"); } }
         }
         if (fcnt != 4) { throw new Exception("proto field count"); }
+
+        // ---- Parsing Vulnerability Hardening Regression Suite ----
+
+        // 1. BsonReader.SkipElement case 5 (binary) int32 n+1 overflow (n = int.MaxValue)
+        byte[] bsonOverflow = new byte[] { (byte)0xFF, (byte)0xFF, (byte)0xFF, (byte)0x7F, (byte)0x00, (byte)0x01 };
+        BsonReader brOv = new BsonReader(bsonOverflow);
+        bool bsonOvThrew = false;
+        try { brOv.SkipElement(5); } catch (BsonException) { bsonOvThrew = true; }
+        if (!bsonOvThrew) { throw new Exception("BsonReader.SkipElement accepted int.MaxValue binary length overflow"); }
+
+        // 2. BsonReader.ReadElementHeader / SkipElement(t, bodyEnd) parent boundary & NUL check
+        byte[] bsonTwoDocs = new byte[] {
+            // Doc 1: total=5 (empty doc, bodyEnd=5), followed by extra trailing bytes
+            (byte)5, (byte)0, (byte)0, (byte)0, (byte)0,
+            (byte)16, (byte)97, (byte)0, (byte)1, (byte)0, (byte)0, (byte)0
+        };
+        BsonReader brBound = new BsonReader(bsonTwoDocs);
+        int be1 = brBound.BeginDocument();
+        string bname = "";
+        if (brBound.ReadElementHeader(be1, out bname) != 0) { throw new Exception("BsonReader expected doc end"); }
+        bool brPastEnd = false;
+        try { brBound.ReadElementHeader(be1, out bname); } catch (BsonException) { brPastEnd = true; }
+        if (!brPastEnd) { throw new Exception("BsonReader.ReadElementHeader read past bodyEnd"); }
+
+        byte[] bsonBadStr = new byte[] { (byte)2, (byte)0, (byte)0, (byte)0, (byte)65, (byte)66 }; // missing NUL
+        BsonReader brBadStr = new BsonReader(bsonBadStr);
+        bool brNulThrew = false;
+        try { brBadStr.SkipElement(2); } catch (BsonException) { brNulThrew = true; }
+        if (!brNulThrew) { throw new Exception("BsonReader.SkipElement accepted string without NUL"); }
+
+        // 3. CborReader streaming header truncation & SkipValueDepth strictness
+        byte[] cborHugeArr = new byte[] { (byte)0x9A, (byte)0x01, (byte)0x00, (byte)0x00, (byte)0x00 }; // array(16777216) with 0 remaining bytes
+        bool cbArrThrew = false;
+        try { new CborReader(cborHugeArr).ReadArrayHeader(); } catch (CborException) { cbArrThrew = true; }
+        if (!cbArrThrew) { throw new Exception("CborReader.ReadArrayHeader accepted truncated huge count"); }
+
+        byte[] cborBadChunk = new byte[] { (byte)0x7F, (byte)0x01, (byte)0xFF }; // indef text containing uint(1)
+        bool cbChunkThrew = false;
+        try { new CborReader(cborBadChunk).SkipValue(); } catch (CborException) { cbChunkThrew = true; }
+        if (!cbChunkThrew) { throw new Exception("CborReader.SkipValue accepted mismatched indefinite chunk"); }
+
+        byte[] cborReservedAi = new byte[] { (byte)0xFC }; // major 7, reserved ai=28
+        bool cbResThrew = false;
+        try { new CborReader(cborReservedAi).SkipValue(); } catch (CborException) { cbResThrew = true; }
+        if (!cbResThrew) { throw new Exception("CborReader.SkipValue accepted reserved ai=28"); }
+
+        byte[] cborStrayBreak = new byte[] { (byte)0xFF };
+        bool cbBrkThrew = false;
+        try { new CborReader(cborStrayBreak).SkipValue(); } catch (CborException) { cbBrkThrew = true; }
+        if (!cbBrkThrew) { throw new Exception("CborReader.SkipValue accepted unexpected break"); }
+
+        // 4. MsgPackReader streaming header truncation & uint64 overflow
+        byte[] mpHugeMap = new byte[] { (byte)0xDF, (byte)0x00, (byte)0x01, (byte)0x00, (byte)0x00 }; // map32(65536) with 0 remaining bytes
+        bool mpMapThrew = false;
+        try { new MsgPackReader(mpHugeMap).ReadMapHeader(); } catch (MsgPackException) { mpMapThrew = true; }
+        if (!mpMapThrew) { throw new Exception("MsgPackReader.ReadMapHeader accepted truncated huge count"); }
+
+        byte[] mpBigU64 = new byte[] { (byte)0xCF, (byte)0x80, (byte)0x00, (byte)0x00, (byte)0x00, (byte)0x00, (byte)0x00, (byte)0x00, (byte)0x01 };
+        bool mpU64Threw = false;
+        try { new MsgPackReader(mpBigU64).ReadInt64(); } catch (MsgPackException) { mpU64Threw = true; }
+        if (!mpU64Threw) { throw new Exception("MsgPackReader.ReadInt64 wrapped uint64 >= 2^63 to negative"); }
+        if (new MsgPackReader(mpBigU64).ReadDouble() <= 0.0) { throw new Exception("MsgPackReader.ReadDouble failed on large uint64"); }
+
+        // 5. YamlParser \u0000, \x00, and unpaired surrogates rejected; valid surrogate pair accepted
+        string[] badYamls = new string[] {
+            "k: \"\\u0000\"",
+            "k: \"\\x00\"",
+            "k: \"\\uD800\"",
+            "k: \"\\uDC00\"",
+            "k: \"\\uD800\\u0041\""
+        };
+        for (int i = 0; i < badYamls.Length; i = i + 1) {
+            bool caught = false;
+            try { Yaml.Parse(badYamls[i]); } catch (YamlException) { caught = true; }
+            if (!caught) { throw new Exception("YamlParser accepted illegal escape idx=" + Convert.ToString(i)); }
+        }
+        JsonValue yOk = Yaml.Parse("k: \"\\uD83D\\uDE00\"")!;
+        if (yOk.Get("k").AsString("").Length != 4) { throw new Exception("YamlParser valid surrogate pair failed"); }
+
+        // 6. ProtoReader.ReadString rejects invalid UTF-8 and accepts valid multi-byte UTF-8
+        byte[] protoBadUtf8 = new byte[] { (byte)0x0A, (byte)0x02, (byte)0xFF, (byte)0xFE };
+        ProtoReader prBad = new ProtoReader(protoBadUtf8);
+        bool prUtf8Threw = false;
+        if (prBad.Next()) {
+            try { prBad.ReadString(); } catch (ProtoException) { prUtf8Threw = true; }
+        }
+        if (!prUtf8Threw) { throw new Exception("ProtoReader.ReadString accepted invalid UTF-8"); }
+
+        ProtoWriter pwUtf8 = new ProtoWriter();
+        pwUtf8.WriteString(1, "你好Zan");
+        ProtoReader prUtf8 = new ProtoReader(pwUtf8.ToBytes());
+        if (!prUtf8.Next() || prUtf8.ReadString() != "你好Zan") { throw new Exception("ProtoReader valid UTF-8 regressed"); }
+
+        // 7. JsonDoc / ParseScopedDeferred / JsonDirectReader safely replace unpaired surrogates with U+FFFD (valid UTF-8)
+        string[] loneJsonSurrogates = new string[] {
+            "{\"s\":\"\\uD800\"}",
+            "{\"s\":\"\\uDC00\"}",
+            "{\"s\":\"\\uD800\\u0041\"}"
+        };
+        string[] expectedJsonSurrogates = new string[] {
+            "\uFFFD",
+            "\uFFFD",
+            "\uFFFDA"
+        };
+        for (int i = 0; i < loneJsonSurrogates.Length; i = i + 1) {
+            string js = loneJsonSurrogates[i];
+            string exp = expectedJsonSurrogates[i];
+            JsonDoc d1 = JsonDoc.Parse(js);
+            if (d1.GetString("s", "") != exp) {
+                throw new Exception("JsonDoc.Parse did not map lone surrogate to U+FFFD idx=" + Convert.ToString(i));
+            }
+            JsonDoc.ParseScopedDeferred(js, (JsonDoc d2) => {
+                if (d2.GetString("s", "") != exp) {
+                    throw new Exception("JsonDoc.ParseScopedDeferred did not map lone surrogate to U+FFFD idx=" + Convert.ToString(i));
+                }
+            });
+            nint jp = (nint)js;
+            int jpos = 5;
+            string jout = "";
+            if (!JsonDirectReader.ReadString(js, jp, js.Length, ref jpos, out jout) || jout != exp) {
+                throw new Exception("JsonDirectReader.ReadString did not map lone surrogate to U+FFFD idx=" + Convert.ToString(i));
+            }
+        }
+        JsonDoc okSurr = JsonDoc.Parse("{\"s\":\"\\uD83D\\uDE00\"}");
+        if (okSurr.GetString("s", "").Length != 4) { throw new Exception("JsonDoc valid surrogate pair regressed"); }
 
         Console.WriteLine("formats_deep_ok");
     }

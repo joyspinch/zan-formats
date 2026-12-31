@@ -268,13 +268,63 @@ public class ProtoReader {
         return BitsDouble(ReadFixed64());
     }
 
-    // string 字段（零临时 byte[]，直接从 bufPtr 切片构造字符串）。
+    private void CheckValidUtf8(int st, int n) {
+        nint ptr = bufPtr + (nint)st;
+        int i = 0;
+        while (i < n) {
+            while (i + 8 <= n && (NativeMemory.ReadUnaligned<ulong>(ptr + (nint)i) & 0x8080808080808080UL) == 0UL) {
+                i = i + 8;
+            }
+            if (i >= n) { return; }
+            int c0 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)i) & 255;
+            if (c0 < 128) { i = i + 1; continue; }
+            if (c0 < 194 || c0 > 244) {
+                throw new ProtoException("invalid UTF-8 byte in string at byte " + Convert.ToString(st + i));
+            }
+            if (c0 < 224) {
+                if (i + 1 >= n || (NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 1)) & 192) != 128) {
+                    throw new ProtoException("invalid UTF-8 sequence in string at byte " + Convert.ToString(st + i));
+                }
+                i = i + 2;
+            } else if (c0 < 240) {
+                if (i + 2 >= n) {
+                    throw new ProtoException("truncated UTF-8 sequence in string at byte " + Convert.ToString(st + i));
+                }
+                int c1 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 1)) & 255;
+                int c2 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 2)) & 255;
+                if ((c1 & 192) != 128 || (c2 & 192) != 128) {
+                    throw new ProtoException("invalid UTF-8 continuation byte at byte " + Convert.ToString(st + i));
+                }
+                if ((c0 == 224 && c1 < 160) || (c0 == 237 && c1 >= 160)) {
+                    throw new ProtoException("overlong or surrogate UTF-8 in string at byte " + Convert.ToString(st + i));
+                }
+                i = i + 3;
+            } else {
+                if (i + 3 >= n) {
+                    throw new ProtoException("truncated UTF-8 sequence in string at byte " + Convert.ToString(st + i));
+                }
+                int c1 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 1)) & 255;
+                int c2 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 2)) & 255;
+                int c3 = NativeMemory.ReadUnaligned<byte>(ptr + (nint)(i + 3)) & 255;
+                if ((c1 & 192) != 128 || (c2 & 192) != 128 || (c3 & 192) != 128) {
+                    throw new ProtoException("invalid UTF-8 continuation byte at byte " + Convert.ToString(st + i));
+                }
+                if ((c0 == 240 && c1 < 144) || (c0 == 244 && c1 > 143)) {
+                    throw new ProtoException("out-of-range UTF-8 in string at byte " + Convert.ToString(st + i));
+                }
+                i = i + 4;
+            }
+        }
+    }
+
+    // string 字段（零临时 byte[]，SWAR ASCII 快路径 + UTF-8 合法性校验，直接从 bufPtr 切片构造字符串）。
     [AlwaysInline]
     public string ReadString() {
         ExpectWire(2, "length-delimited");
         int n = LenOf(ReadVarint());
         Need(n);
         if (n == 0) { return ""; }
+        CheckValidUtf8(pos, n);
         string s = StringBuilder.AllocStringFromPtr(bufPtr + (nint)pos, n);
         pos = pos + n;
         return s;
@@ -309,7 +359,9 @@ public class ProtoReader {
             while (pos < end) {
                 int v = (int)ReadVarint();
                 if (count >= arr.Length) {
-                    int[] grown = new int[arr.Length * 2];
+                    long nextCap = (long)arr.Length * 2L;
+                    if (nextCap > 2147483647L) { nextCap = 2147483647L; }
+                    int[] grown = new int[(int)nextCap];
                     Array.Copy(arr, 0, grown, 0, count);
                     arr = grown;
                 }
@@ -341,7 +393,9 @@ public class ProtoReader {
             while (pos < end) {
                 long v = ReadVarint();
                 if (count >= arr.Length) {
-                    long[] grown = new long[arr.Length * 2];
+                    long nextCap = (long)arr.Length * 2L;
+                    if (nextCap > 2147483647L) { nextCap = 2147483647L; }
+                    long[] grown = new long[(int)nextCap];
                     Array.Copy(arr, 0, grown, 0, count);
                     arr = grown;
                 }

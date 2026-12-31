@@ -870,7 +870,9 @@ public class CborReader {
         }
         int ai = ib & 31;
         if (ai == 31) { return -1; }
-        return ai < 24 ? ai : ArgLen(Arg(ai));
+        int n = ai < 24 ? ai : ArgLen(Arg(ai));
+        if (n > len - pos) { ThrowTruncatedNeed(n); }
+        return n;
     }
 
     [AlwaysInline]
@@ -884,7 +886,9 @@ public class CborReader {
         }
         int ai = ib & 31;
         if (ai == 31) { return -1; }
-        return ai < 24 ? ai : ArgLen(Arg(ai));
+        int n = ai < 24 ? ai : ArgLen(Arg(ai));
+        if (n > (len - pos) / 2) { ThrowTruncatedNeed(n); }
+        return n;
     }
 
     public void SkipValue() {
@@ -902,7 +906,17 @@ public class CborReader {
         }
         if (major == 2 || major == 3) {
             if (ai == 31) {
-                while (!AtBreak()) { SkipValueDepth(depth + 1); }
+                while (!AtBreak()) {
+                    int cb = U8();
+                    int cmajor = cb >> 5;
+                    int cai = cb & 31;
+                    if (cmajor != major || cai == 31) {
+                        throw new CborException("bad chunk header at byte " + Convert.ToString(pos - 1));
+                    }
+                    int clen = cai < 24 ? cai : ArgLen(Arg(cai));
+                    if ((uint)clen > (uint)(len - pos)) { ThrowTruncatedNeed(clen); }
+                    pos = pos + clen;
+                }
                 return;
             }
             int n = ai < 24 ? ai : ArgLen(Arg(ai));
@@ -916,6 +930,7 @@ public class CborReader {
                 return;
             }
             int n = ai < 24 ? ai : ArgLen(Arg(ai));
+            if (n > len - pos) { ThrowTruncatedNeed(n); }
             for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); }
             return;
         }
@@ -925,6 +940,7 @@ public class CborReader {
                 return;
             }
             int n = ai < 24 ? ai : ArgLen(Arg(ai));
+            if (n > (len - pos) / 2) { ThrowTruncatedNeed(n); }
             for (int i = 0; i < n; i = i + 1) { SkipValueDepth(depth + 1); SkipValueDepth(depth + 1); }
             return;
         }
@@ -934,9 +950,14 @@ public class CborReader {
             SkipValueDepth(depth + 1);
             return;
         }
+        if (ai < 24) { return; }
+        if (ai == 24) { U8(); return; }
         if (ai == 25) { if (2 > len - pos) { ThrowTruncatedNeed(2); } pos = pos + 2; return; }
         if (ai == 26) { if (4 > len - pos) { ThrowTruncatedNeed(4); } pos = pos + 4; return; }
         if (ai == 27) { if (8 > len - pos) { ThrowTruncatedNeed(8); } pos = pos + 8; return; }
-        if (ai == 24) { U8(); return; }
+        if (ai == 31) {
+            throw new CborException("unexpected break at byte " + Convert.ToString(pos - 1));
+        }
+        ThrowReservedAi(ai);
     }
 }
